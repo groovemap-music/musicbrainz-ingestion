@@ -18,7 +18,7 @@ ARG SCCACHE_SHA256_AMD64=67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea
 ARG SCCACHE_SHA256_ARM64=821a86343191aa1cbab74bd42f9e93c9a63bf85e4742945f40d3ae84193c1c77
 ARG TARGETARCH
 RUN set -eu; \
-    case "${TARGETARCH:-amd64}" in \
+    case "${TARGETARCH:?BuildKit must set TARGETARCH}" in \
     amd64) sccache_arch=x86_64; sccache_sha256="${SCCACHE_SHA256_AMD64}" ;; \
     arm64) sccache_arch=aarch64; sccache_sha256="${SCCACHE_SHA256_ARM64}" ;; \
     *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
