@@ -3,6 +3,20 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.5.0 (2026-12-01)
+
+### Release notes
+
+Releases now publish a multi-platform image: one `linux/amd64` and `linux/arm64` image index per version. Operators should pin the image index digest rather than a per-architecture digest, so the same reference resolves on both platforms.
+
+### Feat
+
+- **release**: publish linux/amd64 and linux/arm64 images
+
+### Fix
+
+- **release**: keep breaking changes below 1.0 with major_version_zero
+
 ## v0.4.1 (2026-11-06)
 
 ### Release notes
