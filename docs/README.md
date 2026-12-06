@@ -29,3 +29,10 @@ Its scripts, tests, and [historical readiness record](publication-readiness.md) 
 auditability. Dependency auditing, local image construction, contract verification, and
 release rehearsal remain explicit supported gates. `check` stays credential-free and
 does not publish, contact a live service, build an image, or perform a history rewrite.
+
+`hygiene` is a repository extension: the recipe from automation's
+[Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally),
+copied unchanged. It runs the publication-hygiene script that CI runs, fetched at the commit
+`.github/workflows/ci.yml` pins `reusable-ci.yml` to. `just setup` fetches it (`just hygiene --fetch`)
+into the Git directory; `just check` runs it offline over the worktree and every commit not on
+`origin/main`. After a pin change, run `just setup` again; until then the recipe exits 2.
