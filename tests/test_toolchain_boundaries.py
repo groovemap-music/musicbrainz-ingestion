@@ -17,7 +17,7 @@ MISE_BOUNDARY = re.compile(r"\bmise\s+exec\s+--\s*$")
 # ("Run publication hygiene locally"). It runs the fetched publication-hygiene script with the system
 # python3 by design, so its block (comment through `exec` line) is exempt only while it is
 # byte-identical to the documented recipe. Any other edit to it, or any other ambient Python, still fails.
-DOCUMENTED_HYGIENE_RECIPE_SHA256 = "2e9f21d042fee98b8ed58f876d6132dc859d4e33d0b87a78f6de87f55535a3f4"
+DOCUMENTED_HYGIENE_RECIPE_SHA256 = "0b09f84286a595276841a08ab99f3572495ce9f69f1b605807d60a9b91c063a6"
 
 
 def documented_hygiene_lines(path: Path, lines: list[str]) -> set[int]:
