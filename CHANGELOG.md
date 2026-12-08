@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.5.1 (2026-12-07)
+
+### Release notes
+
+Security patch release. The JSON serializer is upgraded to serde_json 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650; the SHA-2 dependency moves to 0.11.3, and the Rust build base image is pinned to a new digest. The image is still published as one `linux/amd64` and `linux/arm64` image index per version, so operators should pin the image index digest rather than a per-architecture digest.
+
+### Fix
+
+- **deps**: upgrade serde_json past RUSTSEC-2026-0649/0650
+
 ## v0.5.0 (2026-12-01)
 
 ### Release notes
