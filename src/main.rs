@@ -190,7 +190,15 @@ fn setup_shutdown_handler() -> Arc<tokio::sync::Notify> {
     shutdown
 }
 
-/// Build tracing filter string from Python-style log level
+/// Tracing target of this binary's own events (`main.rs`). The binary is a separate crate from
+/// the `extractor` library, so its events carry this target, not `extractor`, and the filter
+/// has to enable it by name or every line logged here is dropped.
+const BINARY_LOG_TARGET: &str = module_path!();
+
+/// Build tracing filter string from Python-style log level.
+///
+/// Enables the library (`extractor`) and this binary ([`BINARY_LOG_TARGET`]) at the requested
+/// level, and `lapin` one notch quieter.
 fn build_tracing_filter(log_level: &str) -> String {
     let rust_level = match log_level.to_uppercase().as_str() {
         "DEBUG" => "debug",
@@ -201,7 +209,7 @@ fn build_tracing_filter(log_level: &str) -> String {
         _ => "info",
     };
     let lapin_level = if rust_level == "debug" { "info" } else { "warn" };
-    format!("extractor={},lapin={}", rust_level, lapin_level)
+    format!("extractor={rust_level},{BINARY_LOG_TARGET}={rust_level},lapin={lapin_level}")
 }
 
 #[cfg(test)]
