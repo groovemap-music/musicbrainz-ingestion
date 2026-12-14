@@ -1383,8 +1383,9 @@ fn parse_count(path: &Path) -> u64 {
         }
         n
     });
-    let count =
-        crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(path, crate::types::DataType::Artists, sender, None, "20260101-000000").unwrap();
+    let count = crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(path, crate::types::DataType::Artists, sender, None, "20260101-000000")
+        .unwrap()
+        .records;
     assert_eq!(drain.join().unwrap(), count);
     count
 }

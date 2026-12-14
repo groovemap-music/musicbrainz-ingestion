@@ -120,7 +120,7 @@ pub async fn process_musicbrainz_data(
     mq_factory: Arc<dyn MessageQueueFactory>,
 ) -> Result<bool> {
     use self::downloader::{MbDownloader, discover_mb_dump_files};
-    use self::jsonl_parser::{build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
+    use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
 
     let extraction_started_at = chrono::Utc::now();
 
@@ -140,6 +140,7 @@ pub async fn process_musicbrainz_data(
         s.completed_files.clear();
         s.active_connections.clear();
         s.error_count = 0;
+        s.skipped_lines = ExtractionProgress::default();
         s.extraction_status = ExtractionStatus::Running;
     }
 
@@ -230,6 +231,7 @@ pub async fn process_musicbrainz_data(
                     && file_state.status == PhaseStatus::Completed
                 {
                     s.extraction_progress.add(*dt, file_state.records_extracted);
+                    s.skipped_lines.add(*dt, file_state.skipped_lines);
                 }
             }
         }
@@ -253,6 +255,7 @@ pub async fn process_musicbrainz_data(
     };
 
     let mut record_counts: HashMap<String, u64> = HashMap::new();
+    let mut skipped_line_counts: HashMap<String, u64> = HashMap::new();
     let mut success = true;
 
     for (data_type, file_path) in &dump_files {
@@ -280,6 +283,7 @@ pub async fn process_musicbrainz_data(
                 // carries true totals for types completed in an earlier session. Without this
                 // the skipped type's key is omitted from the message entirely.
                 record_counts.insert(data_type.to_string(), status.records_extracted);
+                skipped_line_counts.insert(data_type.to_string(), status.skipped_lines);
                 continue;
             }
         }
@@ -349,19 +353,21 @@ pub async fn process_musicbrainz_data(
         // Wait for all stages — use per-file success flag to avoid cross-file bleed
         let mut file_success = true;
 
-        let total_count = match parser_handle.await {
-            Ok(Ok(count)) => count,
+        let parse_summary = match parser_handle.await {
+            Ok(Ok(summary)) => summary,
             Ok(Err(e)) => {
                 error!("❌ MusicBrainz parser failed for {}: {}", data_type, e);
                 file_success = false;
-                0
+                ParseSummary::default()
             }
             Err(e) => {
                 error!("❌ MusicBrainz parser task panicked for {}: {}", data_type, e);
                 file_success = false;
-                0
+                ParseSummary::default()
             }
         };
+        let total_count = parse_summary.records;
+        let skipped_lines = parse_summary.skipped_lines;
 
         match batcher_handle.await {
             Ok(Ok(())) => {}
@@ -387,6 +393,24 @@ pub async fn process_musicbrainz_data(
             }
         }
 
+        // A skipped line is a record that was never published. Past the configured limit the
+        // file is not extracted: announcing it complete would let a downstream stale-row purge
+        // delete the rows those lines should have refreshed.
+        let skip_limit_error = (skipped_lines > config.max_skipped_lines).then(|| {
+            format!(
+                "{}: {} unparsable line(s) skipped (first line number(s): {:?}), more than MUSICBRAINZ_MAX_SKIPPED_LINES={}",
+                file_name, skipped_lines, parse_summary.first_skipped_lines, config.max_skipped_lines
+            )
+        });
+        if let Some(reason) = &skip_limit_error {
+            error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+            file_success = false;
+        }
+        {
+            let mut s = state.write().await;
+            s.skipped_lines.add(*data_type, skipped_lines);
+        }
+
         if !file_success {
             success = false;
         }
@@ -397,7 +421,9 @@ pub async fn process_musicbrainz_data(
         // Completed and the file remains pending on the next run — instead of the
         // signal being silently and permanently dropped for a file the marker
         // already claims is done.
-        if file_success && let Err(e) = mq.send_file_complete(*data_type, file_name, total_count).instrument(extract_span.clone()).await {
+        if file_success
+            && let Err(e) = mq.send_file_complete(*data_type, file_name, total_count, skipped_lines).instrument(extract_span.clone()).await
+        {
             error!("❌ Failed to send file_complete for {}: {}", data_type, e);
             file_success = false;
             success = false;
@@ -406,6 +432,10 @@ pub async fn process_musicbrainz_data(
         // Mark file complete only on success; on failure, save current state without marking complete
         {
             let mut sm = state_marker.lock().await;
+            sm.record_skipped_lines(file_name, skipped_lines, &parse_summary.first_skipped_lines);
+            if let Some(reason) = skip_limit_error {
+                sm.processing_phase.errors.push(reason);
+            }
             if file_success {
                 sm.complete_file_processing(file_name, total_count);
             }
@@ -428,13 +458,18 @@ pub async fn process_musicbrainz_data(
         });
 
         record_counts.insert(data_type.to_string(), total_count);
-        info!("✅ Completed MusicBrainz {} extraction: {} records", data_type, total_count);
+        skipped_line_counts.insert(data_type.to_string(), skipped_lines);
+        if file_success {
+            info!("✅ Completed MusicBrainz {} extraction: {} records, {} line(s) skipped", data_type, total_count, skipped_lines);
+        } else {
+            error!("❌ MusicBrainz {} extraction failed: {} records sent, {} line(s) skipped", data_type, total_count, skipped_lines);
+        }
     }
 
     // Send extraction_complete to MusicBrainz exchanges only (no masters) — only if all succeeded
     if success {
         let mb_types = DataType::musicbrainz();
-        if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, &mb_types).await {
+        if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, skipped_line_counts, &mb_types).await {
             error!("❌ Failed to send extraction_complete: {}", e);
             success = false;
         }
@@ -464,3 +499,7 @@ pub async fn process_musicbrainz_data(
 
     Ok(success)
 }
+
+#[cfg(test)]
+#[path = "tests/pipeline_tests.rs"]
+mod tests;

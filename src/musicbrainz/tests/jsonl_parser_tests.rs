@@ -669,7 +669,7 @@ fn test_parse_mb_jsonl_file_stamps_every_message_with_dump_version() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, "20260301-000000").unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, "20260301-000000").unwrap().records;
     assert_eq!(count, 2);
 
     for _ in 0..2 {
@@ -700,7 +700,7 @@ fn test_parse_mb_jsonl_file_artists() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
     assert_eq!(count, 2);
 
     let msg1 = rt.block_on(receiver.recv()).unwrap();
@@ -730,11 +730,42 @@ fn test_parse_mb_jsonl_file_skips_malformed_lines() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
-    // Only the good line should be counted
-    assert_eq!(count, 1);
+    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    // Only the good line is a record; the two bad ones are counted as skipped, by line number.
+    assert_eq!(summary, ParseSummary { records: 1, skipped_lines: 2, first_skipped_lines: vec![1, 3] });
     let msg = rt.block_on(receiver.recv()).unwrap();
     assert_eq!(msg.id, "ok-id");
+}
+
+/// Every skipped line is counted, but only the first `SKIPPED_LINE_SAMPLE` line numbers are
+/// kept. Line numbers are physical: blank lines are not skips, but they do advance the count.
+#[test]
+fn test_parse_mb_jsonl_file_counts_every_skip_and_samples_line_numbers() {
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+    use tokio::sync::mpsc;
+    use xz2::write::XzEncoder;
+
+    let good = r#"{"id":"ok-id","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    // Line 1 good, line 2 blank, lines 3-10 broken (8 of them), line 11 good.
+    let mut lines = vec![good.to_string(), String::new()];
+    lines.extend((0..8).map(|n| format!("{{broken {n}")));
+    lines.push(good.to_string());
+    let content = lines.join("\n") + "\n";
+
+    let mut temp_file = NamedTempFile::new().unwrap();
+    let mut encoder = XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content.as_bytes()).unwrap();
+    temp_file.write_all(&encoder.finish().unwrap()).unwrap();
+    temp_file.flush().unwrap();
+
+    let (sender, _receiver) = mpsc::channel(10);
+    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+
+    assert_eq!(summary.records, 2);
+    assert_eq!(summary.skipped_lines, 8);
+    assert_eq!(SKIPPED_LINE_SAMPLE, 5);
+    assert_eq!(summary.first_skipped_lines, vec![3, 4, 5, 6, 7]);
 }
 
 // ─── build_mbid_discogs_map_from_file ─────────────────────────────────────────
@@ -856,7 +887,7 @@ fn test_parse_mb_jsonl_file_with_discogs_map_enriches_relations() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, Some(&map), TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, Some(&map), TEST_DUMP_VERSION).unwrap().records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -906,7 +937,7 @@ fn test_parse_mb_jsonl_file_labels() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION).unwrap().records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -934,7 +965,7 @@ fn test_parse_mb_jsonl_file_releases() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Releases, sender, None, TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Releases, sender, None, TEST_DUMP_VERSION).unwrap().records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -965,7 +996,7 @@ fn test_parse_mb_jsonl_file_with_empty_lines() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -1032,7 +1063,7 @@ fn test_parse_mb_jsonl_file_receiver_dropped() {
     drop(receiver);
 
     // Should stop gracefully without error — returns count of records sent before drop
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
     // Count should be 0 since the very first blocking_send should fail (receiver dropped)
     assert_eq!(count, 0);
 }

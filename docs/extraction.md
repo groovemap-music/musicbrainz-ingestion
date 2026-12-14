@@ -78,6 +78,29 @@ fixtures are under `src/musicbrainz/tests/fixtures/media/` and
 contract](../contracts/catalog-events/README.md) for the generated event schema and
 fixture rules.
 
+## Unparsable lines
+
+A non-empty dump line that does not parse into a record is skipped, and never published, but
+it is not silent. The parser counts the skipped lines of each file and logs the first five at
+`warning`, each with its line number and the full parse error, then a `warning` summary with
+the count and those line numbers. The count is also reported:
+
+- in the [state marker](state-marker-system.md), per file as `skipped_lines` and
+  `first_skipped_lines` under `processing_phase.progress_by_file`, and in total as
+  `processing_phase.skipped_lines`;
+- on `GET /health` as `skipped_lines` per entity, and on `GET /metrics` as
+  `skipped_lines_total`;
+- in `file_complete` as `skipped_lines`, and in `extraction_complete` as
+  `skipped_line_counts` per entity, beside `total_processed` and `record_counts`.
+
+A file with more skipped lines than `MUSICBRAINZ_MAX_SKIPPED_LINES` (default `0`) fails. It
+publishes no `file_complete`, is not marked completed, records the reason in
+`processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
+reports failure. This matters because consumers purge rows the extraction did not refresh
+once `extraction_complete` arrives: a dropped line would otherwise become a deleted row
+downstream. Raise the limit only after deciding those records may be lost; the skipped count
+is still published with the completion events.
+
 ## Publication and HTTP control
 
 The default RabbitMQ prefix is `groovemap-musicbrainz`, overrideable with
@@ -88,7 +111,7 @@ after all four files succeed.
 
 The process listens on `HEALTH_PORT` (default `8000`) and exposes:
 
-- `GET /health` for lifecycle status and per-entity progress;
+- `GET /health` for lifecycle status, per-entity progress, and skipped lines;
 - `GET /metrics` for the legacy JSON counters;
 - `GET /ready` for readiness;
 - `POST /trigger` with optional `{"force_reprocess": true}` to request a run.

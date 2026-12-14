@@ -72,6 +72,15 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
             "releases": state.extraction_progress.releases,
             "total": state.extraction_progress.total(),
         },
+        // Unparsable dump lines skipped this run. Non-zero means records were never published,
+        // whether or not the file was failed for it (MUSICBRAINZ_MAX_SKIPPED_LINES).
+        "skipped_lines": {
+            "artists": state.skipped_lines.artists,
+            "labels": state.skipped_lines.labels,
+            "release_groups": state.skipped_lines.release_groups,
+            "releases": state.skipped_lines.releases,
+            "total": state.skipped_lines.total(),
+        },
         "last_extraction_time": {
             "artists": state.last_extraction_time.get(&crate::types::DataType::Artists).map(|t| t.elapsed().as_secs_f64()),
             "labels": state.last_extraction_time.get(&crate::types::DataType::Labels).map(|t| t.elapsed().as_secs_f64()),
@@ -98,6 +107,7 @@ async fn metrics_handler(State((state, _)): State<AppState>) -> (StatusCode, Jso
         "completed_files": state.completed_files.len(),
         "active_connections": state.active_connections.len(),
         "error_count": state.error_count,
+        "skipped_lines_total": state.skipped_lines.total(),
     });
 
     (StatusCode::OK, Json(metrics))

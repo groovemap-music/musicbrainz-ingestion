@@ -19,6 +19,10 @@ SOURCE = "musicbrainz"
 # The additive v1 field every data message carries: the dump version the record came from,
 # equal to the `version` of that extraction's extraction_complete message.
 DUMP_VERSION_FIELD = "dump_version"
+# Additive v1 fields on the control events: the unparsable lines a file skipped, on
+# file_complete, and the same count per entity type, on extraction_complete.
+SKIPPED_LINES_FIELD = "skipped_lines"
+SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
 
 # The media taxonomy is vendored verbatim from the design repository (see
 # contracts/catalog-events/README.md); it is never generated or rewritten here.
@@ -77,6 +81,8 @@ pub const CONTRACT_NAME: &str = {json.dumps(manifest["contract"])};
 pub const CONTRACT_VERSION: u32 = {manifest["version"]};
 pub const SOURCE: &str = {json.dumps(SOURCE)};
 pub const DUMP_VERSION_FIELD: &str = {json.dumps(DUMP_VERSION_FIELD)};
+pub const SKIPPED_LINES_FIELD: &str = {json.dumps(SKIPPED_LINES_FIELD)};
+pub const SKIPPED_LINE_COUNTS_FIELD: &str = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)};
 pub const AMQP_EXCHANGE_TYPE: &str = {json.dumps(manifest["exchange"]["kind"])};
 pub const EXCHANGE_PREFIX_ENV: &str = {json.dumps(source["exchange_prefix_env"])};
 pub const DEFAULT_EXCHANGE_PREFIX: &str = {json.dumps(source["default_exchange_prefix"])};
@@ -95,6 +101,8 @@ CONTRACT_NAME = {json.dumps(manifest["contract"])}
 CONTRACT_VERSION = {manifest["version"]}
 SOURCE = {json.dumps(SOURCE)}
 DUMP_VERSION_FIELD = {json.dumps(DUMP_VERSION_FIELD)}
+SKIPPED_LINES_FIELD = {json.dumps(SKIPPED_LINES_FIELD)}
+SKIPPED_LINE_COUNTS_FIELD = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)}
 AMQP_EXCHANGE_TYPE = {json.dumps(manifest["exchange"]["kind"])}
 ENTITY_TYPES = {json.dumps(source["entities"])}
 CONSUMERS = {json.dumps(sorted(manifest["consumers"]))}
@@ -130,12 +138,12 @@ def render_all() -> dict[Path, str]:
         ROOT / "src" / "generated" / "catalog_contract.rs": render_rust(manifest),
         CONTRACT_ROOT / "fixtures" / "file-complete.json": json_text({
             "type": "file_complete", "data_type": "artists", "file": "artist.jsonl.xz",
-            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1,
+            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0,
         }),
         CONTRACT_ROOT / "fixtures" / "extraction-complete.json": json_text({
             "type": "extraction_complete", "version": fixture_dump_version,
             "started_at": "2000-01-01T00:00:00Z", "timestamp": "2000-01-01T00:00:01Z",
-            "record_counts": {"artists": 1},
+            "record_counts": {"artists": 1}, SKIPPED_LINE_COUNTS_FIELD: {"artists": 0},
         }),
     }
     for name, payload in definition["fixture_payloads"].items():
@@ -196,6 +204,14 @@ def schema_errors() -> list[str]:
         errors.append(f"data events do not declare {DUMP_VERSION_FIELD}")
     if DUMP_VERSION_FIELD in data["required"]:
         errors.append(f"{DUMP_VERSION_FIELD} must stay optional so the change is additive within v1")
+    # Skipped-line counts on the control events: declared (the control schemas reject unknown
+    # properties) but optional, since a message published before they existed has none.
+    for event, field in (("file_complete", SKIPPED_LINES_FIELD), ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD)):
+        definition = schema["$defs"][event]
+        if field not in definition["properties"]:
+            errors.append(f"{event} events do not declare {field}")
+        if field in definition["required"]:
+            errors.append(f"{field} must stay optional so the change is additive within v1")
     return errors
 
 

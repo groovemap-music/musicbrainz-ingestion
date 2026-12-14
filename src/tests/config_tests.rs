@@ -247,3 +247,33 @@ fn test_from_env_secret_file_with_whitespace() {
         env::remove_var("RABBITMQ_PASSWORD_FILE");
     }
 }
+
+#[test]
+#[serial]
+fn test_from_env_max_skipped_lines_defaults_to_zero() {
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
+    }
+    assert_eq!(ExtractorConfig::default().max_skipped_lines, 0);
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 0);
+}
+
+#[test]
+#[serial]
+fn test_from_env_max_skipped_lines_reads_the_limit_and_falls_back_to_strict() {
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "25");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 25);
+
+    // An unparsable value falls back to the default, which is also the strictest limit, so a
+    // typo can only fail files, never tolerate lost records.
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "-1");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 0);
+
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
+    }
+}

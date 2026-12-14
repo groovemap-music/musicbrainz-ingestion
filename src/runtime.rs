@@ -44,6 +44,9 @@ pub struct ExtractorState {
     pub completed_files: HashSet<String>,
     pub active_connections: HashMap<DataType, String>,
     pub error_count: u64,
+    /// Unparsable dump lines skipped this run, per entity type. Reported on `/health` and
+    /// `/metrics` so dropped lines are visible without OpenTelemetry.
+    pub skipped_lines: ExtractionProgress,
     pub extraction_status: ExtractionStatus,
 }
 

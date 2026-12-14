@@ -135,7 +135,13 @@ fn test_data_message_serializes_dump_version_beside_flattened_fields() {
 
 #[test]
 fn test_file_complete_message() {
-    let msg = FileCompleteMessage { data_type: "artists".to_string(), timestamp: Utc::now(), total_processed: 1000, file: "test.xml".to_string() };
+    let msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 1000,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     assert_eq!(msg.data_type, "artists");
     assert_eq!(msg.total_processed, 1000);
@@ -161,7 +167,13 @@ fn test_message_enum_data() {
 
 #[test]
 fn test_message_enum_file_complete() {
-    let file_msg = FileCompleteMessage { data_type: "labels".to_string(), timestamp: Utc::now(), total_processed: 500, file: "test.xml".to_string() };
+    let file_msg = FileCompleteMessage {
+        data_type: "labels".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 500,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_msg);
     match message {
@@ -176,7 +188,13 @@ fn test_message_enum_extraction_complete() {
     record_counts.insert("artists".to_string(), 9957079);
     record_counts.insert("labels".to_string(), 2349729);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: Default::default(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     match message {
@@ -194,7 +212,13 @@ fn test_extraction_complete_serialization_format() {
     let mut record_counts = std::collections::HashMap::new();
     record_counts.insert("artists".to_string(), 100);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: Default::default(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     let json_str = serde_json::to_string(&message).unwrap();
@@ -246,4 +270,43 @@ fn test_calculate_content_hash_empty_value() {
 
     // Null and empty object should produce different hashes
     assert_ne!(null_hash, empty_obj_hash);
+}
+
+#[test]
+fn test_control_messages_carry_skipped_line_counts_on_the_wire() {
+    let file = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 7,
+        file: "artist.jsonl.xz".to_string(),
+        skipped_lines: 3,
+    };
+    let wire = serde_json::to_value(Message::FileComplete(file)).unwrap();
+    assert_eq!(wire["total_processed"], 7);
+    assert_eq!(wire["skipped_lines"], 3);
+
+    let mut skipped_line_counts = std::collections::HashMap::new();
+    skipped_line_counts.insert("artists".to_string(), 3);
+    let extraction = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts: std::collections::HashMap::from([("artists".to_string(), 7)]),
+        skipped_line_counts,
+    };
+    let wire = serde_json::to_value(Message::ExtractionComplete(extraction)).unwrap();
+    assert_eq!(wire["skipped_line_counts"]["artists"], 3);
+}
+
+#[test]
+fn test_control_messages_from_before_skipped_line_counts_still_deserialize() {
+    let file: FileCompleteMessage =
+        serde_json::from_str(r#"{"data_type":"artists","timestamp":"2000-01-01T00:00:00Z","total_processed":1,"file":"artist.jsonl.xz"}"#).unwrap();
+    assert_eq!(file.skipped_lines, 0);
+
+    let extraction: ExtractionCompleteMessage = serde_json::from_str(
+        r#"{"version":"v","timestamp":"2000-01-01T00:00:00Z","started_at":"2000-01-01T00:00:00Z","record_counts":{"artists":1}}"#,
+    )
+    .unwrap();
+    assert!(extraction.skipped_line_counts.is_empty());
 }

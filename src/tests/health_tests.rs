@@ -375,3 +375,23 @@ async fn test_health_and_metrics_do_not_expose_masters() {
     assert!(health_json.0["last_extraction_time"].get("masters").is_none());
     assert!(metrics_json.0.get("extraction_progress_masters").is_none());
 }
+
+#[tokio::test]
+async fn test_health_and_metrics_report_skipped_lines() {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    {
+        let mut s = state.write().await;
+        s.skipped_lines.add(DataType::Artists, 3);
+        s.skipped_lines.add(DataType::Releases, 2);
+    }
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+
+    let (_, health) = health_handler(State((state.clone(), trigger.clone()))).await;
+    assert_eq!(health.0["skipped_lines"]["artists"], 3);
+    assert_eq!(health.0["skipped_lines"]["labels"], 0);
+    assert_eq!(health.0["skipped_lines"]["releases"], 2);
+    assert_eq!(health.0["skipped_lines"]["total"], 5);
+
+    let (_, metrics) = metrics_handler(State((state, trigger))).await;
+    assert_eq!(metrics.0["skipped_lines_total"], 5);
+}

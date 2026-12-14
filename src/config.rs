@@ -17,6 +17,11 @@ pub struct ExtractorConfig {
     pub musicbrainz_root: PathBuf,
     pub musicbrainz_exchange_prefix: String,
     pub musicbrainz_dump_url: String,
+    /// The most unparsable lines one dump file may have and still count as extracted
+    /// (`MUSICBRAINZ_MAX_SKIPPED_LINES`). A file with more is failed: no `file_complete`, not
+    /// marked done, and no `extraction_complete`, so a downstream purge never treats the lost
+    /// records as deleted. The default, 0, fails a file on its first bad line.
+    pub max_skipped_lines: u64,
 }
 
 impl Default for ExtractorConfig {
@@ -33,6 +38,7 @@ impl Default for ExtractorConfig {
             musicbrainz_root: PathBuf::from("/musicbrainz-data"),
             musicbrainz_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
             musicbrainz_dump_url: "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string(),
+            max_skipped_lines: 0,
         }
     }
 }
@@ -82,6 +88,10 @@ impl ExtractorConfig {
         let musicbrainz_dump_url =
             std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string());
 
+        // Like the other numbers, an unparsable value falls back to the default. Here that is
+        // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
+        let max_skipped_lines = std::env::var("MUSICBRAINZ_MAX_SKIPPED_LINES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
         let progress_log_interval =
@@ -100,6 +110,7 @@ impl ExtractorConfig {
             musicbrainz_root,
             musicbrainz_exchange_prefix,
             musicbrainz_dump_url,
+            max_skipped_lines,
         })
     }
 }

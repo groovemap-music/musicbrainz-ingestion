@@ -72,6 +72,7 @@ numbers fall back to the default.
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
 | `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
+| `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
 | `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |

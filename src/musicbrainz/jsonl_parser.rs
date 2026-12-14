@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use xz2::read::XzDecoder;
 
 use crate::musicbrainz::identifiers;
@@ -499,6 +499,22 @@ pub fn enrich_relations(relations: Vec<Value>, discogs_map: &HashMap<String, i64
         .collect()
 }
 
+/// How many skipped line numbers [`parse_mb_jsonl_file`] keeps, and logs one by one with their
+/// cause. A corrupt file can have millions of bad lines; the count covers all of them, but only
+/// this many are named, so the log and the state marker stay bounded.
+pub const SKIPPED_LINE_SAMPLE: usize = 5;
+
+/// What [`parse_mb_jsonl_file`] did with one file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParseSummary {
+    /// Records parsed and sent downstream.
+    pub records: u64,
+    /// Non-empty lines that did not parse and were never sent. Blank lines are not counted.
+    pub skipped_lines: u64,
+    /// The 1-based line numbers of the first [`SKIPPED_LINE_SAMPLE`] skipped lines.
+    pub first_skipped_lines: Vec<u64>,
+}
+
 /// Parse an xz-compressed MusicBrainz JSONL file line by line.
 ///
 /// **Blocking:** This function performs synchronous I/O and must be run on a
@@ -511,15 +527,19 @@ pub fn enrich_relations(relations: Vec<Value>, discogs_map: &HashMap<String, i64
 /// Every message is stamped with `dump_version`, the version of the dump `path` belongs to.
 ///
 /// Sends each successfully parsed [`DataMessage`] through `sender`.
-/// Malformed lines are skipped with a debug log.
-/// Returns the total count of records successfully parsed and sent.
+///
+/// A non-empty line that does not parse into a record is skipped, not fatal, and is **counted**:
+/// the returned [`ParseSummary`] carries how many lines were skipped and the line numbers of
+/// the first few. The first [`SKIPPED_LINE_SAMPLE`] skips are each logged at `warn` with their
+/// line number and full cause, and a file with any skips ends with a `warn` summary. Deciding
+/// whether that many skips fails the file is the caller's policy, not the parser's.
 pub fn parse_mb_jsonl_file(
     path: &Path,
     data_type: DataType,
     sender: mpsc::Sender<DataMessage>,
     discogs_map: Option<&HashMap<String, i64>>,
     dump_version: &str,
-) -> Result<u64> {
+) -> Result<ParseSummary> {
     let reader = open_jsonl_reader(path, Some(data_type.as_str())).context(format!("Failed to open JSONL file: {:?}", path))?;
 
     let parse_fn: fn(&str, &str) -> Result<DataMessage> = match data_type {
@@ -529,8 +549,10 @@ pub fn parse_mb_jsonl_file(
         DataType::ReleaseGroups => parse_mb_release_group_line,
     };
 
-    let mut count = 0u64;
-    for line_result in reader.lines() {
+    let mut summary = ParseSummary::default();
+    for (index, line_result) in reader.lines().enumerate() {
+        // 1-based physical line number, counting blank lines, so it matches `sed -n Np`.
+        let line_number = index as u64 + 1;
         let line = match line_result {
             Ok(l) => l,
             // A read error from a compressed stream (XzDecoder) is *persistent*, not
@@ -560,20 +582,32 @@ pub fn parse_mb_jsonl_file(
                     warn!("⚠️ Receiver dropped, stopping JSONL parsing");
                     break;
                 }
-                count += 1;
-                if count.is_multiple_of(100_000) {
-                    info!("🔄 Parsed {} {} MusicBrainz records", count, data_type);
+                summary.records += 1;
+                if summary.records.is_multiple_of(100_000) {
+                    info!("🔄 Parsed {} {} MusicBrainz records", summary.records, data_type);
                 }
             }
             Err(e) => {
                 crate::telemetry::record_error(crate::telemetry::Stage::Parse);
-                debug!("⚠️ Skipping malformed JSONL line: {e}");
+                summary.skipped_lines += 1;
+                if summary.first_skipped_lines.len() < SKIPPED_LINE_SAMPLE {
+                    summary.first_skipped_lines.push(line_number);
+                    // `{:#}` prints the whole context chain, so the serde cause (column,
+                    // expected token) is in the log, not just "Failed to parse ... line".
+                    warn!("⚠️ Skipping unparsable {} line {} of {:?}: {:#}", data_type, line_number, path, e);
+                }
             }
         }
     }
 
-    info!("✅ Finished parsing {} {} MusicBrainz records from {:?}", count, data_type, path);
-    Ok(count)
+    if summary.skipped_lines > 0 {
+        warn!(
+            "⚠️ Skipped {} unparsable {} line(s) in {:?}; first line number(s): {:?}",
+            summary.skipped_lines, data_type, path, summary.first_skipped_lines
+        );
+    }
+    info!("✅ Finished parsing {} {} MusicBrainz records from {:?} ({} line(s) skipped)", summary.records, data_type, path, summary.skipped_lines);
+    Ok(summary)
 }
 
 #[cfg(test)]

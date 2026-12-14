@@ -626,6 +626,31 @@ fn test_legacy_marker_json_without_checksums_loads() {
 
     assert!(marker.download_phase.downloads_by_file["artist.jsonl.xz"].checksum.is_none());
     assert!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].source_checksum.is_none());
+    // Nor do they carry skipped-line counts; those default to none skipped.
+    assert_eq!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].skipped_lines, 0);
+    assert!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].first_skipped_lines.is_empty());
+    assert_eq!(marker.processing_phase.skipped_lines, 0);
+}
+
+#[test]
+fn test_record_skipped_lines_is_kept_per_file_and_totalled() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("artist.jsonl.xz");
+    marker.start_file_processing("label.jsonl.xz");
+
+    marker.record_skipped_lines("artist.jsonl.xz", 3, &[3, 6, 9]);
+    marker.record_skipped_lines("label.jsonl.xz", 1, &[42]);
+
+    let artist = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    assert_eq!(artist.skipped_lines, 3);
+    assert_eq!(artist.first_skipped_lines, vec![3, 6, 9]);
+    assert_eq!(marker.processing_phase.skipped_lines, 4);
+
+    // Survives a save/load round trip, which is how operators read it.
+    let json = serde_json::to_string(&marker).unwrap();
+    let loaded: StateMarker = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.processing_phase.progress_by_file["label.jsonl.xz"].first_skipped_lines, vec![42]);
+    assert_eq!(loaded.processing_phase.skipped_lines, 4);
 }
 
 // ── durable save ────────────────────────────────────────────────────

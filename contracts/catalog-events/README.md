@@ -31,6 +31,23 @@ bindings (`DUMP_VERSION_FIELD`), and `just contract-check` fails if the schema s
 declaring it. `definitions/musicbrainz.json`'s `fixture_dump_version` is the version the
 generated data fixtures and the `extraction-complete` fixture share.
 
+## Control event skipped-line counts
+
+`file_complete` carries `skipped_lines`: the non-empty lines of that dump file that did not
+parse into a record and so were never published. `total_processed` counts only the records
+that were sent. `extraction_complete` carries `skipped_line_counts`, the same count per entity
+type, beside `record_counts`. A file that skips more lines than the producer's
+`MUSICBRAINZ_MAX_SKIPPED_LINES` (default 0) fails and sends neither event, so under the
+default both counts are 0; a non-zero count means an operator raised the limit and accepted
+the loss.
+
+Both fields are additive within contract v1. `schemas/event.schema.json` declares them, since
+the control schemas reject unknown properties, without making them required, so a message
+published before they existed still validates and a consumer must treat their absence as
+unknown. `just contract` writes their names into the generated bindings
+(`SKIPPED_LINES_FIELD`, `SKIPPED_LINE_COUNTS_FIELD`), and `just contract-check` fails if the
+schema stops declaring them or makes them required.
+
 ## Release media fields
 
 `releases` events carry two media fields, both additive within contract v1 -- a consumer
