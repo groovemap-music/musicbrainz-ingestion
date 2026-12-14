@@ -151,6 +151,12 @@ pub struct FileCompleteMessage {
     pub timestamp: DateTime<Utc>,
     pub total_processed: u64,
     pub file: String,
+    /// Non-empty lines of the file that could not be parsed into a record and so were never
+    /// published. `total_processed` counts only the records that were sent, so without this a
+    /// consumer cannot tell a complete file from one that silently lost lines. Defaulted so a
+    /// message from before the field existed still deserializes.
+    #[serde(default)]
+    pub skipped_lines: u64,
 }
 
 /// Extraction complete message — sent once after all files finish processing
@@ -160,6 +166,11 @@ pub struct ExtractionCompleteMessage {
     pub timestamp: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub record_counts: std::collections::HashMap<String, u64>,
+    /// Per entity type, the unparsable lines skipped while extracting it — the same count each
+    /// type's `file_complete` carried as `skipped_lines`. Defaulted so a message from before the
+    /// field existed still deserializes.
+    #[serde(default)]
+    pub skipped_line_counts: std::collections::HashMap<String, u64>,
 }
 
 /// File information from S3

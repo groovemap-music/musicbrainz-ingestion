@@ -170,7 +170,7 @@ require("musicbrainz_file_path" in state_marker_source, "MusicBrainz state-marke
 contract_path = ROOT / "contracts" / "catalog-events" / "v1" / "contract.json"
 contract_digest = hashlib.sha256(contract_path.read_bytes()).hexdigest()
 require(
-    contract_digest == "131d7e5b6ca4ae46298f0ae8c2bceeb7c0b55c6594534bca9c37d63db7aa9d32",
+    contract_digest == "b56cc3857f6a9c2e8dd21ca05c95ad11b730e2edd4c2deeda7090bc906d25880",
     "versioned MusicBrainz event contract bytes changed",
 )
 

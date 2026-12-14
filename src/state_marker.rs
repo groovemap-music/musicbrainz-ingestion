@@ -82,6 +82,13 @@ pub struct FileProcessingStatus {
     /// in which case the status is left alone rather than speculatively invalidated.
     #[serde(default)]
     pub source_checksum: Option<String>,
+    /// Unparsable lines the parser skipped in this file; `records_extracted` does not include
+    /// them. Defaulted so markers written before this field existed still load.
+    #[serde(default)]
+    pub skipped_lines: u64,
+    /// The 1-based line numbers of the first few skipped lines, for locating them in the dump.
+    #[serde(default)]
+    pub first_skipped_lines: Vec<u64>,
 }
 
 impl Default for FileProcessingStatus {
@@ -94,6 +101,8 @@ impl Default for FileProcessingStatus {
             started_at: None,
             completed_at: None,
             source_checksum: None,
+            skipped_lines: 0,
+            first_skipped_lines: Vec::new(),
         }
     }
 }
@@ -107,6 +116,9 @@ pub struct ProcessingPhase {
     pub files_processed: usize,
     pub files_total: usize,
     pub records_extracted: u64,
+    /// Sum of `skipped_lines` over every file. Defaulted so older markers still load.
+    #[serde(default)]
+    pub skipped_lines: u64,
     pub current_file: Option<String>,
     pub progress_by_file: HashMap<String, FileProcessingStatus>,
     pub errors: Vec<String>,
@@ -121,6 +133,7 @@ impl Default for ProcessingPhase {
             files_processed: 0,
             files_total: 0,
             records_extracted: 0,
+            skipped_lines: 0,
             current_file: None,
             progress_by_file: HashMap::new(),
             errors: Vec::new(),
@@ -512,9 +525,22 @@ impl StateMarker {
         }
     }
 
+    /// Record the unparsable lines the parser skipped in `filename`.
+    ///
+    /// Called whether or not the file then counts as extracted, so a file failed for having too
+    /// many skips still shows how many, and where, in the marker.
+    pub fn record_skipped_lines(&mut self, filename: &str, skipped_lines: u64, first_skipped_lines: &[u64]) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.skipped_lines = skipped_lines;
+            status.first_skipped_lines = first_skipped_lines.to_vec();
+        }
+        self.sync_phase_totals();
+    }
+
     /// Sync processing and publishing phase totals from per-file progress
     fn sync_phase_totals(&mut self) {
         self.processing_phase.records_extracted = self.processing_phase.progress_by_file.values().map(|s| s.records_extracted).sum();
+        self.processing_phase.skipped_lines = self.processing_phase.progress_by_file.values().map(|s| s.skipped_lines).sum();
         self.publishing_phase.messages_published = self.processing_phase.progress_by_file.values().map(|s| s.messages_published).sum();
         self.publishing_phase.batches_sent = self.processing_phase.progress_by_file.values().map(|s| s.batches_sent).sum();
     }

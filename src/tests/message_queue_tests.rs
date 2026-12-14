@@ -130,8 +130,13 @@ fn test_message_serialization_data() {
 
 #[test]
 fn test_message_serialization_file_complete() {
-    let file_complete_msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 100, file: "test.xml".to_string() };
+    let file_complete_msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 100,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_complete_msg.clone());
     let serialized = serde_json::to_vec(&message).unwrap();
@@ -183,6 +188,7 @@ fn test_extraction_complete_message_roundtrip() {
         timestamp: chrono::Utc::now(),
         started_at: chrono::Utc::now(),
         record_counts: record_counts.clone(),
+        skipped_line_counts: Default::default(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -226,6 +232,7 @@ fn test_file_complete_message_serialization_format() {
         timestamp: chrono::Utc::now(),
         total_processed: 42,
         file: "artist.jsonl.xz".to_string(),
+        skipped_lines: 0,
     };
 
     let message = Message::FileComplete(file_complete_msg);
