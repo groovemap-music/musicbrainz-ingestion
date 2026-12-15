@@ -81,7 +81,11 @@ fixture rules.
 ## Unparsable lines
 
 A non-empty dump line that does not parse into a record is skipped, and never published, but
-it is not silent. The parser counts the skipped lines of each file and logs the first five at
+it is not silent. A record is a JSON object whose `id` is a string MBID, a UUID in its
+hyphenated `8-4-4-4-12` hex form. So a line that is not valid JSON is skipped, and so is valid
+JSON that is not a record: `42`, `[]`, an object with no `id`, or one whose `id` is not a
+string MBID. Such a line has no identity to publish under, so it is never given a placeholder
+id. The parser counts the skipped lines of each file and logs the first five at
 `warning`, each with its line number and the full parse error, then a `warning` summary with
 the count and those line numbers. The count is also reported:
 

@@ -227,15 +227,62 @@ fn find_discogs_id(url_rels: &[Value], entity_type: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Whether `id` has the shape of a MusicBrainz identifier (MBID): a UUID in its canonical
+/// hyphenated form, `8-4-4-4-12` hexadecimal digits. Every entity in a MusicBrainz JSON dump is
+/// keyed by one, so anything else is not a record's identity.
+pub fn is_mbid(id: &str) -> bool {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let mut parts = id.split('-');
+    GROUPS
+        .iter()
+        .all(|&len| parts.next().is_some_and(|part| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())))
+        && parts.next().is_none()
+}
+
+/// The JSON type name of `v`, for error messages.
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The MBID of a decoded dump line, or why the line is not a record.
+///
+/// A record is a JSON object whose `id` is a string MBID ([`is_mbid`]). Valid JSON that is not
+/// one (`42`, `[]`, an object without an `id`, or with an `id` that is not an MBID) has no
+/// identity to publish under, so it is rejected rather than given a placeholder id.
+pub fn record_mbid(v: &Value) -> Result<String> {
+    let Some(record) = v.as_object() else {
+        anyhow::bail!("expected a JSON object, got a {}", json_kind(v));
+    };
+    match record.get("id") {
+        None => anyhow::bail!("record has no \"id\""),
+        Some(Value::String(id)) if is_mbid(id) => Ok(id.clone()),
+        Some(Value::String(id)) => anyhow::bail!("record \"id\" {:?} is not an MBID (a UUID)", id.chars().take(64).collect::<String>()),
+        Some(other) => anyhow::bail!("record \"id\" is a {}, not a string", json_kind(other)),
+    }
+}
+
+/// Decode one `kind` dump line and return it with its MBID; fails unless the line is a record
+/// ([`record_mbid`]), so the caller counts it as skipped instead of publishing it.
+fn parse_record_line(line: &str, kind: &str) -> Result<(Value, String)> {
+    let v: Value = serde_json::from_str(line).with_context(|| format!("Failed to parse {kind} JSONL line"))?;
+    let mbid = record_mbid(&v).with_context(|| format!("{kind} JSONL line is not a record"))?;
+    Ok((v, mbid))
+}
+
 /// Parse a single MusicBrainz JSONL artist line into a [`DataMessage`].
 ///
 /// `sha256` is [`calculate_content_hash`] of the final `data` value, computed
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_artist_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let v: Value = serde_json::from_str(line).context("Failed to parse artist JSONL line")?;
-
-    let mbid = v["id"].as_str().unwrap_or("unknown").to_string();
+    let (v, mbid) = parse_record_line(line, "artist")?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -280,9 +327,7 @@ pub fn parse_mb_artist_line(line: &str, dump_version: &str) -> Result<DataMessag
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_label_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let v: Value = serde_json::from_str(line).context("Failed to parse label JSONL line")?;
-
-    let mbid = v["id"].as_str().unwrap_or("unknown").to_string();
+    let (v, mbid) = parse_record_line(line, "label")?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -321,9 +366,7 @@ pub fn parse_mb_label_line(line: &str, dump_version: &str) -> Result<DataMessage
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let v: Value = serde_json::from_str(line).context("Failed to parse release JSONL line")?;
-
-    let mbid = v["id"].as_str().unwrap_or("unknown").to_string();
+    let (v, mbid) = parse_record_line(line, "release")?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -373,9 +416,7 @@ pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessa
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_release_group_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let v: Value = serde_json::from_str(line).context("Failed to parse release-group JSONL line")?;
-
-    let mbid = v["id"].as_str().unwrap_or("unknown").to_string();
+    let (v, mbid) = parse_record_line(line, "release-group")?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -406,7 +447,8 @@ pub fn parse_mb_release_group_line(line: &str, dump_version: &str) -> Result<Dat
 ///
 /// Scans the `relations` array for entries with `target-type: "url"` and `type: "discogs"`.
 /// Only lines that contain a Discogs URL relation are added to the map.
-/// Malformed lines are silently skipped.
+/// Malformed lines, and lines that are not a record ([`record_mbid`]), are silently skipped:
+/// the second pass counts them.
 pub fn build_mbid_discogs_map_from_file(path: &Path, entity_type: &str) -> Result<HashMap<String, i64>> {
     let reader = open_jsonl_reader(path, None).context(format!("Failed to open file for MBID map: {:?}", path))?;
 
@@ -431,9 +473,8 @@ pub fn build_mbid_discogs_map_from_file(path: &Path, entity_type: &str) -> Resul
             Ok(v) => v,
             Err(_) => continue,
         };
-        let mbid = match v["id"].as_str() {
-            Some(id) => id.to_string(),
-            None => continue,
+        let Ok(mbid) = record_mbid(&v) else {
+            continue;
         };
         let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         let url_rels = extract_url_rels(all_rels);
@@ -509,7 +550,8 @@ pub const SKIPPED_LINE_SAMPLE: usize = 5;
 pub struct ParseSummary {
     /// Records parsed and sent downstream.
     pub records: u64,
-    /// Non-empty lines that did not parse and were never sent. Blank lines are not counted.
+    /// Non-empty lines that were never sent: lines that are not valid JSON, and valid JSON that
+    /// is not a record ([`record_mbid`]). Blank lines are not counted.
     pub skipped_lines: u64,
     /// The 1-based line numbers of the first [`SKIPPED_LINE_SAMPLE`] skipped lines.
     pub first_skipped_lines: Vec<u64>,
@@ -528,7 +570,8 @@ pub struct ParseSummary {
 ///
 /// Sends each successfully parsed [`DataMessage`] through `sender`.
 ///
-/// A non-empty line that does not parse into a record is skipped, not fatal, and is **counted**:
+/// A non-empty line that does not parse into a record (invalid JSON, or JSON that is not an object
+/// with a string MBID `id`) is skipped, not fatal, and is **counted**:
 /// the returned [`ParseSummary`] carries how many lines were skipped and the line numbers of
 /// the first few. The first [`SKIPPED_LINE_SAMPLE`] skips are each logged at `warn` with their
 /// line number and full cause, and a file with any skips ends with a `warn` summary. Deciding

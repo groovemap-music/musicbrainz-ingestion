@@ -30,7 +30,7 @@ fn malformed_and_empty_are_schema_shaped() {
 
 #[test]
 fn identifiers_are_hashed_and_raw_fields_survive() {
-    let release = json!({"id":"release", "title":"Title", "barcode":"07599251581", "label-info":[{"catalog-number":"1-25158"}], "relations":[]});
+    let release = json!({"id":"00000000-0000-4000-8000-000000000001", "title":"Title", "barcode":"07599251581", "label-info":[{"catalog-number":"1-25158"}], "relations":[]});
     let original = parse_mb_release_line(&release.to_string(), "20260101").unwrap();
     assert_eq!(original.data["barcode"], "07599251581");
     assert_eq!(original.data["catalog_numbers"][0]["catalog_number"], "1-25158");
