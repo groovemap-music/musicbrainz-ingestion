@@ -80,7 +80,7 @@ fn test_extract_external_links_all_discogs() {
 fn test_extract_url_rels_filters_by_target_type() {
     let relations = serde_json::json!([
         {"type": "discogs", "target-type": "url", "url": {"resource": "https://www.discogs.com/artist/108713"}},
-        {"type": "collaboration", "target-type": "artist", "artist": {"id": "some-mbid", "name": "Test"}},
+        {"type": "collaboration", "target-type": "artist", "artist": {"id": "d5c92a6b-35c0-5a06-95aa-ec628614decc", "name": "Test"}},
         {"type": "wikipedia", "target-type": "url", "url": {"resource": "https://en.wikipedia.org/wiki/Test"}}
     ]);
     let url_rels = extract_url_rels(relations.as_array().unwrap());
@@ -98,7 +98,7 @@ fn test_extract_url_rels_empty_relations() {
 #[test]
 fn test_extract_url_rels_no_url_type() {
     let relations = serde_json::json!([
-        {"type": "collaboration", "target-type": "artist", "target": {"id": "some-mbid"}}
+        {"type": "collaboration", "target-type": "artist", "target": {"id": "d5c92a6b-35c0-5a06-95aa-ec628614decc"}}
     ]);
     let url_rels = extract_url_rels(relations.as_array().unwrap());
     assert!(url_rels.is_empty());
@@ -111,7 +111,7 @@ fn test_extract_entity_rels_normalizes_format() {
     let relations = serde_json::json!([
         {
             "type": "member of band", "target-type": "artist", "direction": "backward",
-            "artist": {"id": "artist-mbid-1", "name": "James Hetfield"},
+            "artist": {"id": "166cf591-45ff-58df-8f37-bb6cfa09ae8f", "name": "James Hetfield"},
             "attributes": ["guitar", "lead vocals"],
             "begin": "1981", "end": null, "ended": false
         },
@@ -126,7 +126,7 @@ fn test_extract_entity_rels_normalizes_format() {
     // Normalized fields
     assert_eq!(entity_rels[0]["type"], "member of band");
     assert_eq!(entity_rels[0]["target_type"], "artist");
-    assert_eq!(entity_rels[0]["target_mbid"], "artist-mbid-1");
+    assert_eq!(entity_rels[0]["target_mbid"], "166cf591-45ff-58df-8f37-bb6cfa09ae8f");
     assert_eq!(entity_rels[0]["direction"], "backward");
     assert_eq!(entity_rels[0]["begin_date"], "1981");
     assert!(entity_rels[0]["end_date"].is_null());
@@ -224,7 +224,7 @@ fn test_parse_mb_artist_line_with_discogs() {
 
 #[test]
 fn test_parse_mb_artist_line_no_discogs() {
-    let line = r#"{"id":"some-mbid","name":"Unknown","sort-name":"Unknown","type":"Person","gender":"Male","life-span":{"begin":"1990","end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line = r#"{"id":"d5c92a6b-35c0-5a06-95aa-ec628614decc","name":"Unknown","sort-name":"Unknown","type":"Person","gender":"Male","life-span":{"begin":"1990","end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let msg = parse_mb_artist_line(line, TEST_DUMP_VERSION).unwrap();
     assert!(msg.data["discogs_artist_id"].is_null());
     assert_eq!(msg.data["gender"], "Male");
@@ -239,7 +239,7 @@ fn test_parse_mb_artist_line_invalid_json() {
 
 #[test]
 fn test_parse_mb_artist_line_life_span_fields() {
-    let line = r#"{"id":"test-id","name":"Solo Artist","sort-name":"Artist, Solo","type":"Person","gender":"Female","life-span":{"begin":"1985","end":null,"ended":false},"area":{"name":"New York"},"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line = r#"{"id":"8fe00aef-7309-59a4-a023-63d4789b9759","name":"Solo Artist","sort-name":"Artist, Solo","type":"Person","gender":"Female","life-span":{"begin":"1985","end":null,"ended":false},"area":{"name":"New York"},"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let msg = parse_mb_artist_line(line, TEST_DUMP_VERSION).unwrap();
     assert_eq!(msg.data["life_span"]["begin"], "1985");
     assert!(msg.data["life_span"]["end"].is_null());
@@ -265,7 +265,7 @@ fn test_parse_mb_label_line_with_discogs() {
 
 #[test]
 fn test_parse_mb_label_line_no_discogs() {
-    let line = r#"{"id":"label-mbid","name":"Indie Label","type":"Imprint","label-code":null,"life-span":{"begin":"2000","end":null,"ended":false},"area":null,"disambiguation":"small indie","relations":[]}"#;
+    let line = r#"{"id":"07dcfa01-8500-5096-83f2-c2c8bfc3b569","name":"Indie Label","type":"Imprint","label-code":null,"life-span":{"begin":"2000","end":null,"ended":false},"area":null,"disambiguation":"small indie","relations":[]}"#;
     let msg = parse_mb_label_line(line, TEST_DUMP_VERSION).unwrap();
     assert!(msg.data["discogs_label_id"].is_null());
     assert_eq!(msg.data["name"], "Indie Label");
@@ -297,28 +297,71 @@ fn test_parse_mb_release_line_with_discogs() {
 
 #[test]
 fn test_parse_mb_release_line_no_discogs() {
-    let line =
-        r#"{"id":"release-mbid","title":"Unknown Release","barcode":null,"status":"Bootleg","release-group":{"id":"group-mbid"},"relations":[]}"#;
+    let line = r#"{"id":"1ae28051-5cab-5aa2-adc4-02a86d4fff90","title":"Unknown Release","barcode":null,"status":"Bootleg","release-group":{"id":"group-mbid"},"relations":[]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     assert!(msg.data["discogs_release_id"].is_null());
     assert_eq!(msg.data["name"], "Unknown Release");
     assert_eq!(msg.data["status"], "Bootleg");
 }
 
+/// Valid JSON that is not a record has no identity to publish under. Before the fix every one of
+/// these parsed into a message with id "unknown".
 #[test]
-fn test_parse_mb_release_line_invalid_json() {
-    let result = parse_mb_release_line("[]", TEST_DUMP_VERSION);
-    // An array is valid JSON but will produce "unknown" id — it should succeed but produce null fields
-    // Actually this won't error because serde_json::from_str succeeds on arrays.
-    // The function returns Ok with "unknown" id.
-    assert!(result.is_ok());
+fn test_parse_mb_lines_reject_valid_json_that_is_not_a_record() {
+    let not_records = [
+        ("42", "expected a JSON object, got a number"),
+        ("[]", "expected a JSON object, got a array"),
+        ("null", "expected a JSON object, got a null"),
+        (r#""b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d""#, "expected a JSON object, got a string"),
+        (r#"{"name": "Record with no id"}"#, "record has no \"id\""),
+        (r#"{"id": null, "name": "Null id"}"#, "record \"id\" is a null, not a string"),
+        (r#"{"id": 42, "name": "Numeric id"}"#, "record \"id\" is a number, not a string"),
+        (r#"{"id": "", "name": "Empty id"}"#, "record \"id\" \"\" is not an MBID"),
+        (r#"{"id": "unknown", "name": "Placeholder id"}"#, "record \"id\" \"unknown\" is not an MBID"),
+    ];
+    type LineParser = fn(&str, &str) -> Result<DataMessage>;
+    let parsers: [(&str, LineParser); 4] = [
+        ("artist", parse_mb_artist_line),
+        ("label", parse_mb_label_line),
+        ("release", parse_mb_release_line),
+        ("release-group", parse_mb_release_group_line),
+    ];
+    for (kind, parse) in parsers {
+        for (line, cause) in not_records {
+            let err = parse(line, TEST_DUMP_VERSION).expect_err(&format!("{kind} line {line} is not a record"));
+            let message = format!("{err:#}");
+            assert!(message.starts_with(&format!("{kind} JSONL line is not a record: ")), "{message}");
+            assert!(message.contains(cause), "{kind} line {line}: {message}");
+        }
+    }
+}
+
+#[test]
+fn test_is_mbid_accepts_only_hyphenated_uuids() {
+    assert!(is_mbid("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"));
+    assert!(is_mbid("B10BBBFC-CF9E-42E0-BE17-E2C3E1D2600D"));
+    for not_an_mbid in [
+        "",
+        "unknown",
+        "mbid-1",
+        "b10bbbfccf9e42e0be17e2c3e1d2600d",
+        "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600",
+        "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d0",
+        "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d-",
+        "b10bbbfc-cf9e-42e0-be17e-2c3e1d2600d",
+        "g10bbbfc-cf9e-42e0-be17-e2c3e1d2600d",
+        " b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d",
+        "{b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d}",
+    ] {
+        assert!(!is_mbid(not_an_mbid), "{not_an_mbid:?}");
+    }
 }
 
 // ─── parse_mb_release_line: media_raw ────────────────────────────────────────
 
 #[test]
 fn test_parse_mb_release_line_media_raw_single_cd() {
-    let line = r#"{"id":"release-cd","title":"Single CD Release","barcode":null,"status":"Official","release-group":{"id":"rg-1"},"relations":[],"media":[{"format":"CD","format-id":"9712d52a-4509-3d4b-a1a2-67c88c643e31","position":1,"title":null,"track-count":12,"tracks":[{"id":"t1","title":"Track One"}]}]}"#;
+    let line = r#"{"id":"9178d076-36c8-5bae-851b-b7b18390112b","title":"Single CD Release","barcode":null,"status":"Official","release-group":{"id":"9cc34e07-071c-563f-899e-ce37537df6e8"},"relations":[],"media":[{"format":"CD","format-id":"9712d52a-4509-3d4b-a1a2-67c88c643e31","position":1,"title":null,"track-count":12,"tracks":[{"id":"t1","title":"Track One"}]}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert_eq!(media.len(), 1);
@@ -335,7 +378,7 @@ fn test_parse_mb_release_line_media_raw_single_cd() {
 fn test_parse_mb_release_line_media_raw_vinyl_two_mediums_position_order() {
     // A 2x12" vinyl release: two mediums, each with its own format/title/track-count,
     // preserved in position order.
-    let line = r#"{"id":"release-vinyl","title":"Double Vinyl Release","barcode":null,"status":"Official","release-group":{"id":"rg-2"},"relations":[],"media":[{"format":"12\" Vinyl","format-id":"fmt-1","position":1,"title":"Side A/B","track-count":6,"tracks":[{"id":"t1"}]},{"format":"12\" Vinyl","format-id":"fmt-1","position":2,"title":"Side C/D","track-count":5,"tracks":[{"id":"t2"}]}]}"#;
+    let line = r#"{"id":"704059e5-21ce-5a57-b07b-d538f2c98de2","title":"Double Vinyl Release","barcode":null,"status":"Official","release-group":{"id":"rg-2"},"relations":[],"media":[{"format":"12\" Vinyl","format-id":"fmt-1","position":1,"title":"Side A/B","track-count":6,"tracks":[{"id":"t1"}]},{"format":"12\" Vinyl","format-id":"fmt-1","position":2,"title":"Side C/D","track-count":5,"tracks":[{"id":"t2"}]}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert_eq!(media.len(), 2);
@@ -349,7 +392,7 @@ fn test_parse_mb_release_line_media_raw_vinyl_two_mediums_position_order() {
 
 #[test]
 fn test_parse_mb_release_line_media_raw_digital_media() {
-    let line = r#"{"id":"release-digital","title":"Digital Release","barcode":null,"status":"Official","release-group":{"id":"rg-3"},"relations":[],"media":[{"format":"Digital Media","format-id":"fmt-2","position":1,"title":null,"track-count":10,"tracks":[]}]}"#;
+    let line = r#"{"id":"af958b27-f082-5b96-b409-93aacd4d5148","title":"Digital Release","barcode":null,"status":"Official","release-group":{"id":"rg-3"},"relations":[],"media":[{"format":"Digital Media","format-id":"fmt-2","position":1,"title":null,"track-count":10,"tracks":[]}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert_eq!(media.len(), 1);
@@ -360,7 +403,7 @@ fn test_parse_mb_release_line_media_raw_digital_media() {
 #[test]
 fn test_parse_mb_release_line_media_raw_missing_format() {
     // A medium lacking a `format` key: emit null, not omit the key.
-    let line = r#"{"id":"release-noformat","title":"No Format Release","barcode":null,"status":"Official","release-group":{"id":"rg-4"},"relations":[],"media":[{"position":1,"title":null,"track-count":3,"tracks":[]}]}"#;
+    let line = r#"{"id":"543caea0-e6df-5abc-9367-cfb41c784dc3","title":"No Format Release","barcode":null,"status":"Official","release-group":{"id":"rg-4"},"relations":[],"media":[{"position":1,"title":null,"track-count":3,"tracks":[]}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert_eq!(media.len(), 1);
@@ -372,8 +415,7 @@ fn test_parse_mb_release_line_media_raw_missing_format() {
 
 #[test]
 fn test_parse_mb_release_line_media_raw_no_media_field_emits_empty_list() {
-    let line =
-        r#"{"id":"release-mbid","title":"Unknown Release","barcode":null,"status":"Bootleg","release-group":{"id":"group-mbid"},"relations":[]}"#;
+    let line = r#"{"id":"1ae28051-5cab-5aa2-adc4-02a86d4fff90","title":"Unknown Release","barcode":null,"status":"Bootleg","release-group":{"id":"group-mbid"},"relations":[]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert!(media.is_empty());
@@ -382,7 +424,7 @@ fn test_parse_mb_release_line_media_raw_no_media_field_emits_empty_list() {
 #[test]
 fn test_parse_mb_release_line_media_raw_strips_discs() {
     // `discs` (per-medium disc-id listings) must never be emitted either.
-    let line = r#"{"id":"release-discs","title":"Release With Discs","barcode":null,"status":"Official","release-group":{"id":"rg-5"},"relations":[],"media":[{"format":"CD","format-id":"fmt-3","position":1,"title":null,"track-count":8,"tracks":[],"discs":[{"id":"disc-1","sectors":123456}]}]}"#;
+    let line = r#"{"id":"7d0d25de-4954-54d8-b4b7-6a6eadcf4c61","title":"Release With Discs","barcode":null,"status":"Official","release-group":{"id":"rg-5"},"relations":[],"media":[{"format":"CD","format-id":"fmt-3","position":1,"title":null,"track-count":8,"tracks":[],"discs":[{"id":"disc-1","sectors":123456}]}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
     let media = msg.data["media_raw"].as_array().unwrap();
     assert_eq!(media.len(), 1);
@@ -391,7 +433,7 @@ fn test_parse_mb_release_line_media_raw_strips_discs() {
 
 #[test]
 fn test_parse_mb_release_line_media_raw_changes_sha256() {
-    let base = r#"{"id":"release-hash","title":"Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-6"},"relations":[]"#;
+    let base = r#"{"id":"9b8de098-bdfa-50b7-b4dd-01b61be8b575","title":"Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-6"},"relations":[]"#;
     let line_no_media = format!("{base}}}");
     let line_with_media =
         format!(r#"{base},"media":[{{"format":"CD","format-id":"fmt-4","position":1,"title":null,"track-count":9,"tracks":[]}}]}}"#);
@@ -407,7 +449,7 @@ fn test_parse_mb_release_line_media_raw_changes_sha256() {
 
 #[test]
 fn test_parse_mb_release_line_country_release_events_catalog_numbers() {
-    let line = r#"{"id":"release-full","title":"Full Release","barcode":null,"country":"GB","status":"Official","release-group":{"id":"rg-7"},"relations":[],"release-events":[{"date":"1969-09-26","area":{"id":"area-1","name":"United Kingdom"}},{"date":"1969-10-01","area":{"id":"area-2","name":"United States"}}],"label-info":[{"catalog-number":"PCS 7088","label":{"id":"label-1","name":"Parlophone"}},{"catalog-number":"SO-383","label":{"id":"label-2","name":"Apple"}}]}"#;
+    let line = r#"{"id":"74edd3a3-97c7-51f0-9627-575d2b51f259","title":"Full Release","barcode":null,"country":"GB","status":"Official","release-group":{"id":"rg-7"},"relations":[],"release-events":[{"date":"1969-09-26","area":{"id":"area-1","name":"United Kingdom"}},{"date":"1969-10-01","area":{"id":"area-2","name":"United States"}}],"label-info":[{"catalog-number":"PCS 7088","label":{"id":"a8e2adc1-bc87-583a-98f8-6bc2a94566b1","name":"Parlophone"}},{"catalog-number":"SO-383","label":{"id":"label-2","name":"Apple"}}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
 
     assert_eq!(msg.data["country"], "GB");
@@ -424,7 +466,7 @@ fn test_parse_mb_release_line_country_release_events_catalog_numbers() {
     let catalog_numbers = msg.data["catalog_numbers"].as_array().unwrap();
     assert_eq!(catalog_numbers.len(), 2);
     assert_eq!(catalog_numbers[0]["catalog_number"], "PCS 7088");
-    assert_eq!(catalog_numbers[0]["label_mbid"], "label-1");
+    assert_eq!(catalog_numbers[0]["label_mbid"], "a8e2adc1-bc87-583a-98f8-6bc2a94566b1");
     assert_eq!(catalog_numbers[0]["label_name"], "Parlophone");
     assert_eq!(catalog_numbers[1]["catalog_number"], "SO-383");
     assert_eq!(catalog_numbers[1]["label_mbid"], "label-2");
@@ -433,7 +475,7 @@ fn test_parse_mb_release_line_country_release_events_catalog_numbers() {
 
 #[test]
 fn test_parse_mb_release_line_no_country_events_or_catalog_numbers() {
-    let line = r#"{"id":"release-empty","title":"No Extras","barcode":null,"status":"Official","release-group":{"id":"rg-8"},"relations":[]}"#;
+    let line = r#"{"id":"bde75331-caa9-5bc4-a2c2-84230b7c122d","title":"No Extras","barcode":null,"status":"Official","release-group":{"id":"rg-8"},"relations":[]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
 
     assert!(msg.data["country"].is_null());
@@ -445,7 +487,7 @@ fn test_parse_mb_release_line_no_country_events_or_catalog_numbers() {
 fn test_parse_mb_release_line_drops_malformed_release_events_and_catalog_numbers() {
     // A release-event with neither `date` nor `area` carries nothing and is dropped;
     // a label-info entry without a `catalog-number` carries no identifier and is dropped.
-    let line = r#"{"id":"release-malformed","title":"Malformed Release","barcode":null,"status":"Official","release-group":{"id":"rg-9"},"relations":[],"release-events":[{},{"date":"1970-01-01","area":{"id":"area-3","name":"France"}}],"label-info":[{"label":{"id":"label-3","name":"No Catalog Label"}},{"catalog-number":"CAT-1","label":{"id":"label-4","name":"Good Label"}}]}"#;
+    let line = r#"{"id":"1aea5850-a510-56aa-b48f-8f0670c8092b","title":"Malformed Release","barcode":null,"status":"Official","release-group":{"id":"rg-9"},"relations":[],"release-events":[{},{"date":"1970-01-01","area":{"id":"area-3","name":"France"}}],"label-info":[{"label":{"id":"label-3","name":"No Catalog Label"}},{"catalog-number":"CAT-1","label":{"id":"label-4","name":"Good Label"}}]}"#;
     let msg = parse_mb_release_line(line, TEST_DUMP_VERSION).unwrap();
 
     let events = msg.data["release_events"].as_array().unwrap();
@@ -461,7 +503,7 @@ fn test_parse_mb_release_line_drops_malformed_release_events_and_catalog_numbers
 
 #[test]
 fn test_parse_mb_release_line_country_changes_sha256() {
-    let base = r#"{"id":"release-country-hash","title":"Country Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-10"},"relations":[]"#;
+    let base = r#"{"id":"caf3051c-3dd2-5944-bc9c-b91166601967","title":"Country Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-10"},"relations":[]"#;
     let line_no_country = format!("{base}}}");
     let line_with_country = format!(r#"{base},"country":"US"}}"#);
 
@@ -474,7 +516,7 @@ fn test_parse_mb_release_line_country_changes_sha256() {
 
 #[test]
 fn test_parse_mb_release_line_release_events_change_sha256() {
-    let base = r#"{"id":"release-events-hash","title":"Events Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-11"},"relations":[]"#;
+    let base = r#"{"id":"4ea20fae-437e-5c9c-bdcf-17ce652cd6ec","title":"Events Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-11"},"relations":[]"#;
     let line_no_events = format!("{base}}}");
     let line_with_events = format!(r#"{base},"release-events":[{{"date":"1971-01-01","area":{{"id":"area-4","name":"Germany"}}}}]}}"#);
 
@@ -487,7 +529,7 @@ fn test_parse_mb_release_line_release_events_change_sha256() {
 
 #[test]
 fn test_parse_mb_release_line_catalog_numbers_change_sha256() {
-    let base = r#"{"id":"release-catalog-hash","title":"Catalog Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-12"},"relations":[]"#;
+    let base = r#"{"id":"187b3472-ee31-5590-839e-09c4b45a425a","title":"Catalog Hash Release","barcode":null,"status":"Official","release-group":{"id":"rg-12"},"relations":[]"#;
     let line_no_catalog = format!("{base}}}");
     let line_with_catalog = format!(r#"{base},"label-info":[{{"catalog-number":"CAT-2","label":{{"id":"label-5","name":"Hash Label"}}}}]}}"#);
 
@@ -526,7 +568,7 @@ fn test_parse_mb_release_group_line_with_discogs() {
 
 #[test]
 fn test_parse_mb_release_group_line_no_discogs() {
-    let line = r#"{"id":"rg-mbid","title":"Unknown Album","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"test","relations":[]}"#;
+    let line = r#"{"id":"b48138d3-8e83-5cae-8590-d48943975cd7","title":"Unknown Album","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"test","relations":[]}"#;
     let msg = parse_mb_release_group_line(line, TEST_DUMP_VERSION).unwrap();
     assert!(msg.data["discogs_master_id"].is_null());
     assert_eq!(msg.data["name"], "Unknown Album");
@@ -548,8 +590,8 @@ fn test_parse_mb_release_group_line_invalid_json() {
 
 #[test]
 fn test_parse_mb_artist_line_sha256_deterministic_and_differs() {
-    let line_a = r#"{"id":"artist-1","name":"A","sort-name":"A","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
-    let line_b = r#"{"id":"artist-1","name":"B","sort-name":"B","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line_a = r#"{"id":"9440867b-456f-51b6-be32-5f5c42b857b0","name":"A","sort-name":"A","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line_b = r#"{"id":"9440867b-456f-51b6-be32-5f5c42b857b0","name":"B","sort-name":"B","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
 
     let msg_a1 = parse_mb_artist_line(line_a, TEST_DUMP_VERSION).unwrap();
     let msg_a2 = parse_mb_artist_line(line_a, TEST_DUMP_VERSION).unwrap();
@@ -563,8 +605,8 @@ fn test_parse_mb_artist_line_sha256_deterministic_and_differs() {
 
 #[test]
 fn test_parse_mb_label_line_sha256_deterministic_and_differs() {
-    let line_a = r#"{"id":"label-1","name":"A","type":"Imprint","label-code":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"disambiguation":"","relations":[]}"#;
-    let line_b = r#"{"id":"label-1","name":"B","type":"Imprint","label-code":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"disambiguation":"","relations":[]}"#;
+    let line_a = r#"{"id":"a8e2adc1-bc87-583a-98f8-6bc2a94566b1","name":"A","type":"Imprint","label-code":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"disambiguation":"","relations":[]}"#;
+    let line_b = r#"{"id":"a8e2adc1-bc87-583a-98f8-6bc2a94566b1","name":"B","type":"Imprint","label-code":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"disambiguation":"","relations":[]}"#;
 
     let msg_a1 = parse_mb_label_line(line_a, TEST_DUMP_VERSION).unwrap();
     let msg_a2 = parse_mb_label_line(line_a, TEST_DUMP_VERSION).unwrap();
@@ -578,8 +620,8 @@ fn test_parse_mb_label_line_sha256_deterministic_and_differs() {
 
 #[test]
 fn test_parse_mb_release_line_sha256_deterministic_and_differs() {
-    let line_a = r#"{"id":"release-1","title":"A","barcode":null,"status":"Official","release-group":{"id":"rg-1"},"relations":[]}"#;
-    let line_b = r#"{"id":"release-1","title":"B","barcode":null,"status":"Official","release-group":{"id":"rg-1"},"relations":[]}"#;
+    let line_a = r#"{"id":"ed58b5df-5951-59ba-aaff-02b78ed5a658","title":"A","barcode":null,"status":"Official","release-group":{"id":"9cc34e07-071c-563f-899e-ce37537df6e8"},"relations":[]}"#;
+    let line_b = r#"{"id":"ed58b5df-5951-59ba-aaff-02b78ed5a658","title":"B","barcode":null,"status":"Official","release-group":{"id":"9cc34e07-071c-563f-899e-ce37537df6e8"},"relations":[]}"#;
 
     let msg_a1 = parse_mb_release_line(line_a, TEST_DUMP_VERSION).unwrap();
     let msg_a2 = parse_mb_release_line(line_a, TEST_DUMP_VERSION).unwrap();
@@ -593,10 +635,8 @@ fn test_parse_mb_release_line_sha256_deterministic_and_differs() {
 
 #[test]
 fn test_parse_mb_release_group_line_sha256_deterministic_and_differs() {
-    let line_a =
-        r#"{"id":"rg-1","title":"A","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"","relations":[]}"#;
-    let line_b =
-        r#"{"id":"rg-1","title":"B","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"","relations":[]}"#;
+    let line_a = r#"{"id":"9cc34e07-071c-563f-899e-ce37537df6e8","title":"A","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"","relations":[]}"#;
+    let line_b = r#"{"id":"9cc34e07-071c-563f-899e-ce37537df6e8","title":"B","primary-type":"Album","secondary-types":[],"first-release-date":"2020","disambiguation":"","relations":[]}"#;
 
     let msg_a1 = parse_mb_release_group_line(line_a, TEST_DUMP_VERSION).unwrap();
     let msg_a2 = parse_mb_release_group_line(line_a, TEST_DUMP_VERSION).unwrap();
@@ -613,10 +653,10 @@ fn test_parse_mb_release_group_line_sha256_deterministic_and_differs() {
 /// One minimal valid line per entity kind, so a test can cover every kind the same way.
 fn minimal_line(data_type: DataType) -> &'static str {
     match data_type {
-        DataType::Artists => r#"{"id":"mbid-a","name":"Artist","sort-name":"Artist","type":"Person","relations":[]}"#,
-        DataType::Labels => r#"{"id":"mbid-l","name":"Label","type":"Original Production","relations":[]}"#,
-        DataType::ReleaseGroups => r#"{"id":"mbid-rg","title":"Group","primary-type":"Album","relations":[]}"#,
-        DataType::Releases => r#"{"id":"mbid-r","title":"Release","status":"Official","relations":[]}"#,
+        DataType::Artists => r#"{"id":"e108c2c6-61a3-5c6d-b329-7d4c4c390e54","name":"Artist","sort-name":"Artist","type":"Person","relations":[]}"#,
+        DataType::Labels => r#"{"id":"6c71b124-7fa1-579a-a7b8-94e4be4f18cb","name":"Label","type":"Original Production","relations":[]}"#,
+        DataType::ReleaseGroups => r#"{"id":"68553e59-cde2-55a2-8149-d22625df017a","title":"Group","primary-type":"Album","relations":[]}"#,
+        DataType::Releases => r#"{"id":"82e45fa5-4142-50e6-a73f-51675a904ecd","title":"Release","status":"Official","relations":[]}"#,
     }
 }
 
@@ -660,7 +700,11 @@ fn test_parse_mb_jsonl_file_stamps_every_message_with_dump_version() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let content = format!("{}\n{}\n", minimal_line(DataType::Labels), minimal_line(DataType::Labels).replace("mbid-l", "mbid-l2"));
+    let content = format!(
+        "{}\n{}\n",
+        minimal_line(DataType::Labels),
+        minimal_line(DataType::Labels).replace("6c71b124-7fa1-579a-a7b8-94e4be4f18cb", "cb127149-b53a-5177-8997-7fff5fce02e6")
+    );
     let mut temp_file = NamedTempFile::new().unwrap();
     let mut encoder = XzEncoder::new(Vec::new(), 1);
     encoder.write_all(content.as_bytes()).unwrap();
@@ -687,8 +731,8 @@ fn test_parse_mb_jsonl_file_artists() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let line1 = r#"{"id":"mbid-1","name":"Artist One","sort-name":"One, Artist","type":"Person","gender":"Male","life-span":{"begin":"1970","end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
-    let line2 = r#"{"id":"mbid-2","name":"Artist Two","sort-name":"Two, Artist","type":"Group","gender":null,"life-span":{"begin":"1990","end":"2000","ended":true},"area":{"name":"Berlin"},"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line1 = r#"{"id":"aec69742-91b9-53da-922c-49e3b5f0f692","name":"Artist One","sort-name":"One, Artist","type":"Person","gender":"Male","life-span":{"begin":"1970","end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line2 = r#"{"id":"821ce51e-e615-5f4e-82c3-7751b19a86c9","name":"Artist Two","sort-name":"Two, Artist","type":"Group","gender":null,"life-span":{"begin":"1990","end":"2000","ended":true},"area":{"name":"Berlin"},"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let content = format!("{}\n{}\n", line1, line2);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -704,10 +748,10 @@ fn test_parse_mb_jsonl_file_artists() {
     assert_eq!(count, 2);
 
     let msg1 = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg1.id, "mbid-1");
+    assert_eq!(msg1.id, "aec69742-91b9-53da-922c-49e3b5f0f692");
 
     let msg2 = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg2.id, "mbid-2");
+    assert_eq!(msg2.id, "821ce51e-e615-5f4e-82c3-7751b19a86c9");
     assert_eq!(msg2.data["area"], "Berlin");
 }
 
@@ -718,7 +762,7 @@ fn test_parse_mb_jsonl_file_skips_malformed_lines() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let good = r#"{"id":"ok-id","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let good = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let content = format!("not json at all\n{}\n{{broken}}\n", good);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -734,7 +778,36 @@ fn test_parse_mb_jsonl_file_skips_malformed_lines() {
     // Only the good line is a record; the two bad ones are counted as skipped, by line number.
     assert_eq!(summary, ParseSummary { records: 1, skipped_lines: 2, first_skipped_lines: vec![1, 3] });
     let msg = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg.id, "ok-id");
+    assert_eq!(msg.id, "d3923d44-6cd0-5fb1-88d2-11c160eee1c6");
+}
+
+/// Valid JSON that is not a record is skipped and counted exactly like a line that is not JSON:
+/// nothing is sent for it. Before the fix lines 2 to 5 were each sent as a record with id
+/// "unknown" and counted in `records`.
+#[test]
+fn test_parse_mb_jsonl_file_skips_and_counts_lines_that_are_not_records() {
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+    use tokio::sync::mpsc;
+    use xz2::write::XzEncoder;
+
+    let good = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","sort-name":"Artist, Good","type":"Person","relations":[]}"#;
+    let content = format!("{good}\n42\n[]\n{{\"name\": \"Record with no id\"}}\n{{\"id\": \"unknown\"}}\n{good}\n");
+
+    let mut temp_file = NamedTempFile::new().unwrap();
+    let mut encoder = XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content.as_bytes()).unwrap();
+    temp_file.write_all(&encoder.finish().unwrap()).unwrap();
+    temp_file.flush().unwrap();
+
+    let (sender, mut receiver) = mpsc::channel(10);
+    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    assert_eq!(summary, ParseSummary { records: 2, skipped_lines: 4, first_skipped_lines: vec![2, 3, 4, 5] });
+    let mut sent = Vec::new();
+    while let Ok(msg) = receiver.try_recv() {
+        sent.push(msg.id);
+    }
+    assert_eq!(sent, ["d3923d44-6cd0-5fb1-88d2-11c160eee1c6", "d3923d44-6cd0-5fb1-88d2-11c160eee1c6"]);
 }
 
 /// Every skipped line is counted, but only the first `SKIPPED_LINE_SAMPLE` line numbers are
@@ -746,7 +819,7 @@ fn test_parse_mb_jsonl_file_counts_every_skip_and_samples_line_numbers() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let good = r#"{"id":"ok-id","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let good = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     // Line 1 good, line 2 blank, lines 3-10 broken (8 of them), line 11 good.
     let mut lines = vec![good.to_string(), String::new()];
     lines.extend((0..8).map(|n| format!("{{broken {n}")));
@@ -777,9 +850,9 @@ fn test_build_mbid_discogs_map() {
     use xz2::write::XzEncoder;
 
     // Line 1: has a Discogs URL relation → should appear in map
-    let line_with_discogs = r#"{"id":"artist-mbid-1","name":"Artist With Discogs","sort-name":"With Discogs, Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/12345"}}]}"#;
+    let line_with_discogs = r#"{"id":"166cf591-45ff-58df-8f37-bb6cfa09ae8f","name":"Artist With Discogs","sort-name":"With Discogs, Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/12345"}}]}"#;
     // Line 2: no Discogs URL relation → should NOT appear in map
-    let line_without_discogs = r#"{"id":"artist-mbid-2","name":"Artist Without Discogs","sort-name":"Without Discogs, Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"wikipedia","target-type":"url","url":{"resource":"https://en.wikipedia.org/wiki/Some_Artist"}}]}"#;
+    let line_without_discogs = r#"{"id":"2493bbed-4ace-5b8b-aa6b-2e091d4d9fa6","name":"Artist Without Discogs","sort-name":"Without Discogs, Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"wikipedia","target-type":"url","url":{"resource":"https://en.wikipedia.org/wiki/Some_Artist"}}]}"#;
     let content = format!("{}\n{}\n", line_with_discogs, line_without_discogs);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -791,8 +864,8 @@ fn test_build_mbid_discogs_map() {
 
     let map = build_mbid_discogs_map_from_file(temp_file.path(), "artist").unwrap();
     assert_eq!(map.len(), 1);
-    assert_eq!(map.get("artist-mbid-1"), Some(&12345i64));
-    assert!(!map.contains_key("artist-mbid-2"));
+    assert_eq!(map.get("166cf591-45ff-58df-8f37-bb6cfa09ae8f"), Some(&12345i64));
+    assert!(!map.contains_key("2493bbed-4ace-5b8b-aa6b-2e091d4d9fa6"));
 }
 
 // ─── enrich_relations ─────────────────────────────────────────────────────────
@@ -839,7 +912,7 @@ fn test_enrich_relations_empty() {
 fn test_enrich_relations_no_target_id() {
     use std::collections::HashMap;
     let mut map = HashMap::new();
-    map.insert("some-mbid".to_string(), 999i64);
+    map.insert("d5c92a6b-35c0-5a06-95aa-ec628614decc".to_string(), 999i64);
 
     // Relation with empty target_mbid — should get null
     let relations = vec![serde_json::json!({"type": "misc", "target_type": "artist", "target_mbid": ""})];
@@ -852,10 +925,10 @@ fn test_enrich_relations_no_target_id() {
 fn test_enrich_relations_skips_non_matching_target_type() {
     use std::collections::HashMap;
     let mut map = HashMap::new();
-    map.insert("label-mbid".to_string(), 500i64);
+    map.insert("07dcfa01-8500-5096-83f2-c2c8bfc3b569".to_string(), 500i64);
 
     // Relation with target_type "label" should not be enriched when entity_type is "artists"
-    let relations = vec![serde_json::json!({"type": "misc", "target_type": "label", "target_mbid": "label-mbid"})];
+    let relations = vec![serde_json::json!({"type": "misc", "target_type": "label", "target_mbid": "07dcfa01-8500-5096-83f2-c2c8bfc3b569"})];
     let enriched = enrich_relations(relations, &map, "artists");
     assert_eq!(enriched.len(), 1);
     // Should not have the artist enrichment field since target_type doesn't match
@@ -872,7 +945,7 @@ fn test_parse_mb_jsonl_file_with_discogs_map_enriches_relations() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let line = r#"{"id":"mbid-artist","name":"Test Artist","sort-name":"Artist, Test","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"collaboration","target-type":"artist","artist":{"id":"target-mbid-A","name":"Collab Artist"}}]}"#;
+    let line = r#"{"id":"70c5dd85-3eb2-55a7-9139-cd49e9620105","name":"Test Artist","sort-name":"Artist, Test","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[{"type":"collaboration","target-type":"artist","artist":{"id":"target-mbid-A","name":"Collab Artist"}}]}"#;
     let content = format!("{}\n", line);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -925,7 +998,7 @@ fn test_parse_mb_jsonl_file_labels() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let line = r#"{"id":"label-mbid-1","name":"Test Label","type":"Original Production","label-code":100,"life-span":{"begin":"1950","end":null,"ended":false},"area":{"name":"Germany"},"disambiguation":"","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/label/9999"}}]}"#;
+    let line = r#"{"id":"38a18d4d-5cba-5486-81a9-9fed53621b32","name":"Test Label","type":"Original Production","label-code":100,"life-span":{"begin":"1950","end":null,"ended":false},"area":{"name":"Germany"},"disambiguation":"","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/label/9999"}}]}"#;
     let content = format!("{}\n", line);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -941,7 +1014,7 @@ fn test_parse_mb_jsonl_file_labels() {
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg.id, "label-mbid-1");
+    assert_eq!(msg.id, "38a18d4d-5cba-5486-81a9-9fed53621b32");
     assert_eq!(msg.data["discogs_label_id"], 9999);
     assert_eq!(msg.data["name"], "Test Label");
 }
@@ -953,7 +1026,7 @@ fn test_parse_mb_jsonl_file_releases() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let line = r#"{"id":"release-mbid-1","title":"Test Album","barcode":"1234567890","status":"Official","release-group":{"id":"rg-mbid-1"},"relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/release/55555"}}]}"#;
+    let line = r#"{"id":"81036eed-11a3-5e07-a5a4-991332bd6100","title":"Test Album","barcode":"1234567890","status":"Official","release-group":{"id":"rg-mbid-1"},"relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/release/55555"}}]}"#;
     let content = format!("{}\n", line);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -969,7 +1042,7 @@ fn test_parse_mb_jsonl_file_releases() {
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg.id, "release-mbid-1");
+    assert_eq!(msg.id, "81036eed-11a3-5e07-a5a4-991332bd6100");
     assert_eq!(msg.data["discogs_release_id"], 55555);
     assert_eq!(msg.data["name"], "Test Album");
 }
@@ -983,7 +1056,7 @@ fn test_parse_mb_jsonl_file_with_empty_lines() {
     use tokio::sync::mpsc;
     use xz2::write::XzEncoder;
 
-    let good = r#"{"id":"ok-id","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let good = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     // Mix empty lines, whitespace-only lines, and valid data
     let content = format!("\n\n{}\n   \n\n", good);
 
@@ -1000,7 +1073,7 @@ fn test_parse_mb_jsonl_file_with_empty_lines() {
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
-    assert_eq!(msg.id, "ok-id");
+    assert_eq!(msg.id, "d3923d44-6cd0-5fb1-88d2-11c160eee1c6");
 }
 
 // ─── build_mbid_discogs_map_from_file: malformed lines ──────────────────────
@@ -1011,13 +1084,14 @@ fn test_build_mbid_discogs_map_with_malformed_lines() {
     use tempfile::NamedTempFile;
     use xz2::write::XzEncoder;
 
-    let valid_line =
-        r#"{"id":"mbid-good","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
+    let valid_line = r#"{"id":"19c69f29-4c5b-5eb8-a168-ed3476e3895e","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
     let no_id_line =
         r#"{"name":"no id field","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/99"}}]}"#;
+    let placeholder_id_line =
+        r#"{"id":"unknown","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/77"}}]}"#;
     let invalid_json = "not json at all";
-    // Mix: valid, invalid JSON, empty line, line with no id, valid again
-    let content = format!("{}\n{}\n\n{}\n{}\n", valid_line, invalid_json, no_id_line, valid_line);
+    // Mix: valid, invalid JSON, empty line, line with no id, line with a non-MBID id, valid again
+    let content = format!("{}\n{}\n\n{}\n{}\n{}\n", valid_line, invalid_json, no_id_line, placeholder_id_line, valid_line);
 
     let mut temp_file = NamedTempFile::new().unwrap();
     let mut encoder = XzEncoder::new(Vec::new(), 1);
@@ -1029,7 +1103,7 @@ fn test_build_mbid_discogs_map_with_malformed_lines() {
     let map = build_mbid_discogs_map_from_file(temp_file.path(), "artist").unwrap();
     // Only the valid line with id should appear (duplicated = 1 entry)
     assert_eq!(map.len(), 1);
-    assert_eq!(map.get("mbid-good"), Some(&42i64));
+    assert_eq!(map.get("19c69f29-4c5b-5eb8-a168-ed3476e3895e"), Some(&42i64));
 }
 
 #[test]
@@ -1048,7 +1122,7 @@ fn test_parse_mb_jsonl_file_receiver_dropped() {
     use xz2::write::XzEncoder;
 
     // Create a file with multiple valid lines
-    let line = r#"{"id":"mbid-1","name":"Artist","sort-name":"Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line = r#"{"id":"aec69742-91b9-53da-922c-49e3b5f0f692","name":"Artist","sort-name":"Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let content = format!("{}\n{}\n{}\n{}\n{}\n", line, line, line, line, line);
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -1100,7 +1174,7 @@ fn test_build_mbid_discogs_map_truncated_xz_is_fatal_not_busyloop() {
     use tempfile::NamedTempFile;
 
     // Many lines so the compressed stream is large enough to truncate mid-body.
-    let line = r#"{"id":"mbid-x","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
+    let line = r#"{"id":"43074f7d-31f6-5ea8-b24e-5c7844711a2f","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
     let content = std::iter::repeat_n(line, 500).collect::<Vec<_>>().join("\n") + "\n";
 
     let mut temp_file = NamedTempFile::new().unwrap();
@@ -1128,7 +1202,7 @@ fn test_parse_mb_jsonl_file_truncated_xz_is_fatal_not_busyloop() {
     use tempfile::NamedTempFile;
     use tokio::sync::mpsc;
 
-    let line = r#"{"id":"mbid-1","name":"Artist","sort-name":"Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let line = r#"{"id":"aec69742-91b9-53da-922c-49e3b5f0f692","name":"Artist","sort-name":"Artist","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
     let content = std::iter::repeat_n(line, 500).collect::<Vec<_>>().join("\n") + "\n";
 
     let mut temp_file = NamedTempFile::new().unwrap();

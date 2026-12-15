@@ -1349,7 +1349,9 @@ fn artist_lines(count: usize) -> String {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             noise.push_str(&format!("{state:016x}"));
         }
-        out.push_str(&format!(r#"{{"id":"mbid-{i}","name":"Artist {noise}","sort-name":"Artist {i}","type":"Person","relations":[]}}"#));
+        out.push_str(&format!(
+            r#"{{"id":"00000000-0000-4000-8000-{i:012}","name":"Artist {noise}","sort-name":"Artist {i}","type":"Person","relations":[]}}"#
+        ));
         out.push('\n');
     }
     out

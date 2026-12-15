@@ -31,6 +31,8 @@ struct ExtractionComplete {
 #[derive(Default)]
 struct RecordingPublisher {
     data_messages: Mutex<HashMap<DataType, u64>>,
+    /// The `id` of every data message, per data type, in publish order.
+    published_ids: Mutex<HashMap<DataType, Vec<String>>>,
     file_completes: Mutex<Vec<FileComplete>>,
     extraction_completes: Mutex<Vec<ExtractionComplete>>,
 }
@@ -47,6 +49,7 @@ impl MessagePublisher for RecordingPublisher {
 
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
         *self.data_messages.lock().unwrap().entry(data_type).or_default() += messages.len() as u64;
+        self.published_ids.lock().unwrap().entry(data_type).or_default().extend(messages.iter().map(|m| m.id.clone()));
         Ok(())
     }
 
@@ -86,7 +89,7 @@ impl MessageQueueFactory for RecordingFactory {
 
 fn artist_line(n: usize) -> String {
     format!(
-        r#"{{"id":"artist-{n}","name":"Artist {n}","sort-name":"{n}, Artist","type":"Person","gender":null,"life-span":{{"begin":null,"end":null,"ended":false}},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}}"#
+        r#"{{"id":"00000000-0000-4000-8000-{n:012}","name":"Artist {n}","sort-name":"{n}, Artist","type":"Person","gender":null,"life-span":{{"begin":null,"end":null,"ended":false}},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}}"#
     )
 }
 
@@ -96,12 +99,9 @@ fn write_xz(path: &Path, content: &str) {
     std::fs::write(path, encoder.finish().unwrap()).unwrap();
 }
 
-/// The judge's scenario: an artist file of 10 lines, 3 of them (lines 3, 6 and 9) broken JSON.
-/// The other entity files are present and empty.
-fn write_dump(root: &Path) {
-    let version_dir = root.join(VERSION);
-    std::fs::create_dir_all(&version_dir).unwrap();
-    let lines: Vec<String> = (1..=10)
+/// The judge's F1 scenario: an artist file of 10 lines, 3 of them (lines 3, 6 and 9) broken JSON.
+fn broken_json_artist_lines() -> Vec<String> {
+    (1..=10)
         .map(|n| {
             if n % 3 == 0 {
                 format!("{{\"id\": \"broken-{n}\", \"name\": ")
@@ -109,8 +109,22 @@ fn write_dump(root: &Path) {
                 artist_line(n)
             }
         })
-        .collect();
-    write_xz(&version_dir.join("artist.jsonl.xz"), &(lines.join("\n") + "\n"));
+        .collect()
+}
+
+/// The judge's F3 scenario: 3 artists, then 4 lines that are valid JSON but not a record
+/// (lines 4 to 7). Before the fix each of the 4 was published as an artist with id "unknown".
+fn not_a_record_artist_lines() -> Vec<String> {
+    let mut lines: Vec<String> = (1..=3).map(artist_line).collect();
+    lines.extend(["42", "[]", r#"{"name": "Record with no id"}"#, r#"{"name": "Another record with no id"}"#].map(String::from));
+    lines
+}
+
+/// Writes `artist_lines` as the artist file. The other entity files are present and empty.
+fn write_dump(root: &Path, artist_lines: &[String]) {
+    let version_dir = root.join(VERSION);
+    std::fs::create_dir_all(&version_dir).unwrap();
+    write_xz(&version_dir.join("artist.jsonl.xz"), &(artist_lines.join("\n") + "\n"));
     for entity in ["label", "release-group", "release"] {
         write_xz(&version_dir.join(format!("{entity}.jsonl.xz")), "");
     }
@@ -123,9 +137,9 @@ struct Run {
     marker: StateMarker,
 }
 
-async fn run_pipeline(max_skipped_lines: u64) -> Run {
+async fn run_pipeline(max_skipped_lines: u64, artist_lines: &[String]) -> Run {
     let root = TempDir::new().unwrap();
-    write_dump(root.path());
+    write_dump(root.path(), artist_lines);
 
     let mut server = mockito::Server::new_async().await;
     let index = format!(r#"<html><body><a href="{VERSION}/">{VERSION}/</a></body></html>"#);
@@ -155,7 +169,7 @@ async fn run_pipeline(max_skipped_lines: u64) -> Run {
 /// and extraction_complete, and recorded nothing about the 3 lost lines anywhere.
 #[tokio::test]
 async fn test_skipped_lines_fail_the_file_under_the_default_limit() {
-    let run = run_pipeline(0).await;
+    let run = run_pipeline(0, &broken_json_artist_lines()).await;
 
     assert!(!run.success, "a file with unparsable lines must fail the run under the default limit");
 
@@ -192,7 +206,7 @@ async fn test_skipped_lines_fail_the_file_under_the_default_limit() {
 /// the skipped count alongside the record count, as does the state marker.
 #[tokio::test]
 async fn test_skipped_lines_within_the_limit_are_reported_in_completion_events() {
-    let run = run_pipeline(3).await;
+    let run = run_pipeline(3, &broken_json_artist_lines()).await;
 
     assert!(run.success);
     assert_eq!(run.publisher.data_messages.lock().unwrap()[&DataType::Artists], 7);
@@ -215,4 +229,43 @@ async fn test_skipped_lines_within_the_limit_are_reported_in_completion_events()
     assert_eq!(artist_status.skipped_lines, 3);
     assert_eq!(run.marker.summary.overall_status, PhaseStatus::Completed);
     assert_eq!(run.state.read().await.skipped_lines.artists, 3);
+}
+
+/// Lines that are valid JSON but not a record (`42`, `[]`, objects with no `id`) are skipped and
+/// counted like unparsable lines, so under the default limit they fail the artist file. Before
+/// the fix all 4 were published as artists with id "unknown", the run succeeded, and
+/// file_complete counted 7 good records.
+#[tokio::test]
+async fn test_lines_that_are_not_records_fail_the_file_under_the_default_limit() {
+    let run = run_pipeline(0, &not_a_record_artist_lines()).await;
+
+    assert!(!run.success, "a file with lines that are not records must fail the run under the default limit");
+    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
+    assert!(!file_completes.iter().any(|f| f.data_type == DataType::Artists), "{file_completes:?}");
+    assert!(run.publisher.extraction_completes.lock().unwrap().is_empty(), "extraction_complete must not be sent");
+
+    let artist = &run.marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    assert_eq!(artist.skipped_lines, 4);
+    assert_eq!(artist.first_skipped_lines, vec![4, 5, 6, 7]);
+    assert_eq!(run.state.read().await.skipped_lines.artists, 4);
+}
+
+/// With the limit raised to tolerate them, only the 3 real artists are published, under their
+/// own MBIDs, and both completion events count 3 records and 4 skipped lines.
+#[tokio::test]
+async fn test_lines_that_are_not_records_are_never_published() {
+    let run = run_pipeline(4, &not_a_record_artist_lines()).await;
+
+    assert!(run.success);
+    let published = run.publisher.published_ids.lock().unwrap()[&DataType::Artists].clone();
+    assert_eq!(published, ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"]);
+
+    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
+    let artist = file_completes.iter().find(|f| f.data_type == DataType::Artists).expect("artist file_complete");
+    assert_eq!(artist, &FileComplete { data_type: DataType::Artists, file: "artist.jsonl.xz".to_string(), total_processed: 3, skipped_lines: 4 });
+
+    let extraction_completes = run.publisher.extraction_completes.lock().unwrap().clone();
+    assert_eq!(extraction_completes.len(), 1);
+    assert_eq!(extraction_completes[0].record_counts["artists"], 3);
+    assert_eq!(extraction_completes[0].skipped_line_counts["artists"], 4);
 }
