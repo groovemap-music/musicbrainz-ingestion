@@ -68,10 +68,9 @@ fn test_build_tracing_filter_enables_binary_events() {
 }
 
 #[tokio::test]
-async fn test_setup_shutdown_handler() {
+async fn test_setup_shutdown_handler_starts_uncancelled() {
     let shutdown = setup_shutdown_handler();
-    // Just verify it creates a valid Notify instance
-    assert!(Arc::strong_count(&shutdown) >= 1);
+    assert!(!shutdown.is_cancelled(), "no signal has been delivered yet");
 }
 
 #[test]
@@ -117,7 +116,7 @@ async fn test_apply_failure_cooldown_zero_returns_immediately() {
     // FAILURE_COOLDOWN_SECS=0 must not sleep at all — under start_paused this
     // would otherwise hang forever waiting on virtual time to advance.
     let start = tokio::time::Instant::now();
-    apply_failure_cooldown(Some("0")).await;
+    apply_failure_cooldown(Some("0"), &CancellationToken::new()).await;
     assert!(start.elapsed() < std::time::Duration::from_millis(5));
 }
 
@@ -125,7 +124,36 @@ async fn test_apply_failure_cooldown_zero_returns_immediately() {
 async fn test_apply_failure_cooldown_advances_virtual_clock() {
     // Verify a non-zero value actually requests a sleep of that duration.
     let start = tokio::time::Instant::now();
-    apply_failure_cooldown(Some("60")).await;
+    apply_failure_cooldown(Some("60"), &CancellationToken::new()).await;
     let elapsed = start.elapsed();
     assert!(elapsed >= std::time::Duration::from_secs(60), "expected ≥60s virtual sleep, got {:?}", elapsed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_apply_failure_cooldown_ends_when_shutdown_arrives_mid_sleep() {
+    // A SIGTERM during the cooldown must end it at once. Before the fix the cooldown was a bare
+    // sleep and the process sat out all 600s (docker stop then SIGKILLed it).
+    let shutdown = CancellationToken::new();
+    let signal = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        signal.cancel();
+    });
+
+    let start = tokio::time::Instant::now();
+    apply_failure_cooldown(Some("600"), &shutdown).await;
+    let elapsed = start.elapsed();
+    assert!(elapsed >= std::time::Duration::from_secs(5), "returned before the signal: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(6), "cooldown outlived the shutdown signal: {elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_apply_failure_cooldown_skipped_when_shutdown_already_requested() {
+    // A signal that arrived before the cooldown started (e.g. during the failing run) still counts.
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+
+    let start = tokio::time::Instant::now();
+    apply_failure_cooldown(Some("600"), &shutdown).await;
+    assert!(start.elapsed() < std::time::Duration::from_millis(5));
 }

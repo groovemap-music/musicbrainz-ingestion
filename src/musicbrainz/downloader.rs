@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use tokio::fs;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, warn};
 
 use crate::polite_http::{PoliteClient, PoliteConfig};
@@ -210,10 +211,24 @@ impl MbDownloadResult {
     }
 }
 
+/// The download stopped because shutdown was requested. Any partial output was removed, so the
+/// next run resumes from the last fully verified entity.
+#[derive(Debug)]
+pub struct DownloadInterrupted;
+
+impl std::fmt::Display for DownloadInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MusicBrainz download interrupted by shutdown")
+    }
+}
+
+impl std::error::Error for DownloadInterrupted {}
+
 pub struct MbDownloader {
     output_directory: PathBuf,
     base_url: String,
     client: PoliteClient,
+    shutdown: CancellationToken,
 }
 
 impl MbDownloader {
@@ -227,18 +242,37 @@ impl MbDownloader {
         // host), we'd rather surface the error on first use than panic at startup, but
         // the existing API is non-fallible here, so we fall back to a best-effort default.
         let client = PoliteClient::new(cfg).expect("polite HTTP client init failed — TLS or system config broken");
-        Self { output_directory, base_url, client }
+        Self { output_directory, base_url, client, shutdown: CancellationToken::new() }
+    }
+
+    /// Stop the download as soon as `shutdown` is cancelled: between body chunks, and during
+    /// any request, rate-limit wait or retry backoff. The download then fails with
+    /// [`DownloadInterrupted`]. Without this a SIGTERM waits out a multi-hour download.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Run `fut` to completion unless shutdown is requested first. The polite client's
+    /// rate-limit waits (up to 30 minutes) happen inside these futures, so a stop must not
+    /// wait them out.
+    async fn unless_shutdown<T>(&self, fut: impl std::future::Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(DownloadInterrupted.into()),
+            out = fut => Ok(out),
+        }
     }
 
     /// Discover the latest MusicBrainz dump version and download it if not already present.
     pub async fn download_latest(&self) -> Result<MbDownloadResult> {
         // Step 1: Scrape index page for version directories
         info!("🌐 Fetching MusicBrainz dump index from {}...", self.base_url);
-        let response = self.client.get(&self.base_url).await.context("Failed to fetch MusicBrainz dump index")?;
+        let response = self.unless_shutdown(self.client.get(&self.base_url)).await?.context("Failed to fetch MusicBrainz dump index")?;
         if !response.status().is_success() {
             return Err(anyhow::anyhow!("MusicBrainz index returned HTTP {} for {}", response.status(), self.base_url));
         }
-        let html = response.text().await.context("Failed to read index HTML")?;
+        let html = self.unless_shutdown(response.text()).await?.context("Failed to read index HTML")?;
 
         let versions = parse_version_directories(&html);
         if versions.is_empty() {
@@ -258,11 +292,11 @@ impl MbDownloader {
         // Step 3: Download SHA256SUMS
         let sha_url = format!("{}{}/SHA256SUMS", self.base_url, version);
         info!("⬇️ Fetching SHA256SUMS from {}...", sha_url);
-        let sha_response = self.client.get(&sha_url).await.context("Failed to fetch SHA256SUMS")?;
+        let sha_response = self.unless_shutdown(self.client.get(&sha_url)).await?.context("Failed to fetch SHA256SUMS")?;
         if !sha_response.status().is_success() {
             return Err(anyhow::anyhow!("MusicBrainz SHA256SUMS returned HTTP {} for {}", sha_response.status(), sha_url));
         }
-        let sha_content = sha_response.text().await.context("Failed to read SHA256SUMS")?;
+        let sha_content = self.unless_shutdown(sha_response.text()).await?.context("Failed to read SHA256SUMS")?;
         let checksums = parse_sha256sums(&sha_content);
 
         // Step 4: Create version directory
@@ -339,7 +373,7 @@ impl MbDownloader {
     /// hashed. On any failure (network, checksum, extraction) the partial output file is removed
     /// and the attempt is retried up to [`MB_MAX_DOWNLOAD_RETRIES`] times with exponential backoff.
     async fn stream_download_verify_extract(&self, url: &str, entity: &str, expected_sha256: &str, out_path: &Path) -> Result<()> {
-        use futures::TryStreamExt;
+        use futures::StreamExt;
         use tokio_util::io::{StreamReader, SyncIoBridge};
 
         // Durability: never write the compressed output at its FINAL path while it is still
@@ -363,12 +397,12 @@ impl MbDownloader {
                 }
                 let delay_ms = MB_RETRY_BASE_DELAY_MS * (1u64 << (attempt - 2));
                 warn!("🔄 Retry {}/{} for {} (waiting {}ms)...", attempt - 1, MB_MAX_DOWNLOAD_RETRIES - 1, entity, delay_ms);
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                self.unless_shutdown(tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms))).await?;
             }
 
             info!("⬇️ Streaming {} (attempt {}/{})...", entity, attempt, MB_MAX_DOWNLOAD_RETRIES);
 
-            let response = match self.client.get(url).await {
+            let response = match self.unless_shutdown(self.client.get(url)).await? {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("Failed to start download for {}: {}", entity, e);
@@ -386,8 +420,22 @@ impl MbDownloader {
             }
 
             // Bridge the async reqwest byte stream to a blocking Read and tee SHA256 on the way past.
-            let byte_stream = response.bytes_stream().map_err(std::io::Error::other);
-            let async_read = StreamReader::new(byte_stream);
+            // Every chunk races the shutdown token, so a stop request ends the stream with an
+            // error at once, even when the server is slow or stalled, instead of after the
+            // whole (multi-hour) entity or a 120s read timeout.
+            let shutdown = self.shutdown.clone();
+            let byte_stream = futures::stream::unfold(Some(response.bytes_stream()), move |body| {
+                let shutdown = shutdown.clone();
+                async move {
+                    let mut body = body?;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => Some((Err(std::io::Error::other(DownloadInterrupted)), None)),
+                        chunk = body.next() => chunk.map(|c| (c.map_err(std::io::Error::other), Some(body))),
+                    }
+                }
+            });
+            let async_read = StreamReader::new(Box::pin(byte_stream));
             let sync_read = SyncIoBridge::new(async_read);
             let hashing_reader = HashingReader::new(sync_read);
 
@@ -455,6 +503,15 @@ impl MbDownloader {
                         speed
                     );
                     return Ok(());
+                }
+                Err(_) if self.shutdown.is_cancelled() => {
+                    // The stream was cut by the shutdown token (or failed while stopping): no
+                    // retry, and no partial file left behind for the next run to trip over.
+                    if tmp_path.exists() {
+                        let _ = fs::remove_file(&tmp_path).await;
+                    }
+                    info!("🛑 Shutdown requested, abandoning the {} download", entity);
+                    return Err(DownloadInterrupted.into());
                 }
                 Err(e) => {
                     warn!("⚠️ Attempt {}/{} failed for {}: {}", attempt, MB_MAX_DOWNLOAD_RETRIES, entity, e);

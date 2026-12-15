@@ -155,7 +155,7 @@ async fn run_pipeline(max_skipped_lines: u64, artist_lines: &[String]) -> Run {
     let publisher = Arc::new(RecordingPublisher::default());
     let factory: Arc<dyn MessageQueueFactory> = Arc::new(RecordingFactory(publisher.clone()));
 
-    let success = process_musicbrainz_data(config, state.clone(), Arc::new(AtomicBool::new(false)), false, factory).await.unwrap();
+    let success = process_musicbrainz_data(config, state.clone(), CancellationToken::new(), false, factory).await.unwrap();
 
     let marker_path = StateMarker::musicbrainz_file_path(root.path(), VERSION);
     let marker = StateMarker::load(&marker_path).await.unwrap().expect("state marker written");

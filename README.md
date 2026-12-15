@@ -74,7 +74,7 @@ numbers fall back to the default.
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
 | `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
-| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. |
+| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. During the cooldown `/health` stays up and reports `extraction_status: failed`, and SIGTERM or Ctrl+C exits at once. |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |
 
 This table covers the core settings. Telemetry uses the standard `OTEL_*` variables listed under
