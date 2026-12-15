@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -95,7 +96,6 @@ async fn main() -> Result<()> {
 
     // Cleanup
     info!("🛑 Shutting down musicbrainz-ingestion...");
-    health_handle.abort();
 
     // Flush the final metric export and the last spans before the process goes away, on
     // BOTH exit paths — the failure path below ends in process::exit, which runs no
@@ -105,6 +105,7 @@ async fn main() -> Result<()> {
 
     match extraction_result {
         Ok(_) => {
+            health_handle.abort();
             info!("✅ musicbrainz-ingestion service shutdown complete");
             Ok(())
         }
@@ -117,7 +118,12 @@ async fn main() -> Result<()> {
             // this cooldown is a backstop for the residual case where the
             // failure cause is something the client can't retry past
             // (cap exceeded, network error, etc.).
-            apply_failure_cooldown(std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref()).await;
+            //
+            // The health server stays up through the cooldown, so /health keeps answering and
+            // reports `extraction_status: failed` instead of the port going dark for 10 minutes.
+            // A SIGTERM or Ctrl+C ends the cooldown at once.
+            apply_failure_cooldown(std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref(), &shutdown).await;
+            health_handle.abort();
             std::process::exit(1);
         }
     }
@@ -134,12 +140,24 @@ fn parse_failure_cooldown(env_value: Option<&str>) -> u64 {
     env_value.and_then(|s| s.parse::<u64>().ok()).unwrap_or(DEFAULT_FAILURE_COOLDOWN_SECS)
 }
 
-/// Sleep the configured failure cooldown, if non-zero, before the caller exits.
-async fn apply_failure_cooldown(env_value: Option<&str>) {
+/// Sleep the configured failure cooldown, if non-zero, before the caller exits. Returns at once
+/// when `shutdown` is cancelled, whether the signal arrives during the cooldown or arrived
+/// earlier: an operator stop must not wait out a restart-loop guard.
+async fn apply_failure_cooldown(env_value: Option<&str>, shutdown: &CancellationToken) {
     let cooldown = parse_failure_cooldown(env_value);
-    if cooldown > 0 {
-        error!("😴 Sleeping {}s before exiting to avoid restart-loop flapping (override with FAILURE_COOLDOWN_SECS=0)", cooldown);
-        tokio::time::sleep(std::time::Duration::from_secs(cooldown)).await;
+    if cooldown == 0 {
+        return;
+    }
+    if shutdown.is_cancelled() {
+        info!("🛑 Shutdown already requested, skipping the {}s failure cooldown", cooldown);
+        return;
+    }
+    error!("😴 Sleeping {}s before exiting to avoid restart-loop flapping (override with FAILURE_COOLDOWN_SECS=0; SIGTERM exits at once)", cooldown);
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(cooldown)) => {}
+        _ = shutdown.cancelled() => {
+            info!("🛑 Shutdown requested during the failure cooldown, exiting now");
+        }
     }
 }
 
@@ -162,32 +180,75 @@ fn ascii_art() -> &'static str {
 "#
 }
 
-fn setup_shutdown_handler() -> Arc<tokio::sync::Notify> {
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let shutdown_clone = shutdown.clone();
+/// Install SIGTERM/SIGINT handling and return the token they cancel.
+///
+/// The token is level-triggered: it stays cancelled, so code that only starts waiting after the
+/// signal (the failure cooldown, a download that begins later) still sees it. An edge-triggered
+/// `Notify::notify_waiters()` here used to wake only whoever was parked at that instant.
+///
+/// Once tokio installs these handlers the default "terminate" action is gone for the life of the
+/// process, so the task keeps listening after the first signal: a second SIGTERM or Ctrl+C exits
+/// immediately instead of being swallowed.
+fn setup_shutdown_handler() -> CancellationToken {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    // Installed here, not inside the task, so a signal that arrives before the task first runs
+    // is already captured.
+    let mut signals = ShutdownSignals::install();
 
     tokio::spawn(async move {
+        let (name, _) = signals.next().await;
+        info!("🛑 Received {}", name);
+        token.cancel();
+
+        let (name, code) = signals.next().await;
+        warn!("🛑 Received {} again while shutting down, exiting immediately", name);
+        std::process::exit(code);
+    });
+
+    shutdown
+}
+
+/// The process's SIGINT and SIGTERM listeners, created once so no signal falls between waits.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
         #[cfg(unix)]
         {
-            let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).expect("failed to install SIGTERM handler");
+            use signal::unix::{SignalKind, signal as unix_signal};
+            Self {
+                interrupt: unix_signal(SignalKind::interrupt()).expect("failed to install SIGINT handler"),
+                terminate: unix_signal(SignalKind::terminate()).expect("failed to install SIGTERM handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for the next SIGINT or SIGTERM; returns its name and the conventional `128 + signo`
+    /// exit status.
+    async fn next(&mut self) -> (&'static str, i32) {
+        #[cfg(unix)]
+        {
             tokio::select! {
-                _ = signal::ctrl_c() => {
-                    info!("🛑 Received SIGINT (Ctrl+C)");
-                }
-                _ = sigterm.recv() => {
-                    info!("🛑 Received SIGTERM");
-                }
+                _ = self.interrupt.recv() => ("SIGINT (Ctrl+C)", 130),
+                _ = self.terminate.recv() => ("SIGTERM", 143),
             }
         }
         #[cfg(not(unix))]
         {
             let _ = signal::ctrl_c().await;
-            info!("🛑 Received shutdown signal");
+            ("shutdown signal", 130)
         }
-        shutdown_clone.notify_waiters();
-    });
-
-    shutdown
+    }
 }
 
 /// Tracing target of this binary's own events (`main.rs`). The binary is a separate crate from

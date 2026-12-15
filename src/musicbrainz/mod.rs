@@ -11,49 +11,50 @@ pub mod media;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::{Duration, sleep};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 
 use crate::config::ExtractorConfig;
 use crate::runtime::{
     BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
-    reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
+    reset_status_after_failed_check, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
 use crate::types::{DataMessage, DataType, ExtractionProgress};
 
+/// `shutdown` is level-triggered: once cancelled it stays cancelled, so every check below (and
+/// in [`process_musicbrainz_data`] and the downloader) sees a signal no matter when it arrived.
 pub async fn run_musicbrainz_loop(
     config: Arc<ExtractorConfig>,
     state: Arc<RwLock<ExtractorState>>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
     force_reprocess: bool,
     mq_factory: Arc<dyn MessageQueueFactory>,
     trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
 ) -> Result<()> {
-    // AtomicBool for non-consuming shutdown checks — see spawn_shutdown_flag_monitor. The monitor
-    // parks on the Notify and sets the flag; process_musicbrainz_data polls the flag without side
-    // effects, so the outer select! keeps its own shutdown arm.
-    let shutdown_flag = spawn_shutdown_flag_monitor(shutdown.clone());
-
     info!("🎵 Starting MusicBrainz extraction...");
-
-    let success = process_musicbrainz_data(config.clone(), state.clone(), shutdown_flag.clone(), force_reprocess, mq_factory.clone()).await?;
 
     // `process_musicbrainz_data` returns Ok(false) for BOTH a real failure and a between-files
     // shutdown; only this initial path promoted Ok(false) to Err. Short-circuit shutdown to Ok(())
     // so an operator-requested SIGTERM does not trigger the 600s failure cooldown + exit(1).
-    initial_run_outcome(success, shutdown_flag.load(Ordering::SeqCst), "MusicBrainz")?;
+    let outcome = process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), force_reprocess, mq_factory.clone())
+        .await
+        .and_then(|success| initial_run_outcome(success, shutdown.is_cancelled(), "MusicBrainz"));
+    if outcome.is_err() {
+        // An early `?` leaves the status at Running. main keeps /health up through the failure
+        // cooldown, so it must report what actually happened.
+        reset_status_after_failed_check(&state).await;
+    }
+    outcome?;
 
     info!("✅ Initial MusicBrainz processing completed successfully");
 
-    // Periodic check loop — uses the AtomicBool flag for shutdown detection instead of
-    // Notify::notified() in the select!, since the monitor task already consumes it.
     loop {
-        if shutdown_flag.load(Ordering::SeqCst) {
+        if shutdown.is_cancelled() {
             info!("🛑 Shutdown detected, exiting MusicBrainz periodic check loop");
             break;
         }
@@ -74,9 +75,12 @@ pub async fn run_musicbrainz_loop(
             _ = sleep(check_interval) => {
                 info!("🔄 Starting periodic check for new MusicBrainz dumps...");
                 let start = Instant::now();
-                match process_musicbrainz_data(config.clone(), state.clone(), shutdown_flag.clone(), false, mq_factory.clone()).await {
+                match process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), false, mq_factory.clone()).await {
                     Ok(true) => {
                         info!("✅ Periodic MusicBrainz check completed successfully in {:?}", start.elapsed());
+                    }
+                    Ok(false) if shutdown.is_cancelled() => {
+                        info!("🛑 Periodic MusicBrainz check stopped by shutdown");
                     }
                     Ok(false) => {
                         error!("❌ Periodic MusicBrainz check completed with errors");
@@ -90,8 +94,9 @@ pub async fn run_musicbrainz_loop(
             trigger_force_reprocess = wait_for_trigger(&trigger) => {
                 info!("🔄 MusicBrainz extraction triggered via API (force_reprocess={})...", trigger_force_reprocess);
                 let start = Instant::now();
-                match process_musicbrainz_data(config.clone(), state.clone(), shutdown_flag.clone(), trigger_force_reprocess, mq_factory.clone()).await {
+                match process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), trigger_force_reprocess, mq_factory.clone()).await {
                     Ok(true) => info!("✅ Triggered MusicBrainz extraction completed in {:?}", start.elapsed()),
+                    Ok(false) if shutdown.is_cancelled() => info!("🛑 Triggered MusicBrainz extraction stopped by shutdown"),
                     Ok(false) => error!("❌ Triggered MusicBrainz extraction completed with errors"),
                     Err(e) => {
                         error!("❌ Triggered MusicBrainz extraction failed: {}", e);
@@ -99,7 +104,7 @@ pub async fn run_musicbrainz_loop(
                     }
                 }
             }
-            _ = shutdown.notified() => {
+            _ = shutdown.cancelled() => {
                 info!("🛑 Shutdown requested, stopping MusicBrainz periodic checks");
                 break;
             }
@@ -115,11 +120,11 @@ pub async fn run_musicbrainz_loop(
 pub async fn process_musicbrainz_data(
     config: Arc<ExtractorConfig>,
     state: Arc<RwLock<ExtractorState>>,
-    shutdown_flag: Arc<AtomicBool>,
+    shutdown: CancellationToken,
     force_reprocess: bool,
     mq_factory: Arc<dyn MessageQueueFactory>,
 ) -> Result<bool> {
-    use self::downloader::{MbDownloader, discover_mb_dump_files};
+    use self::downloader::{DownloadInterrupted, MbDownloader, discover_mb_dump_files};
     use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
 
     let extraction_started_at = chrono::Utc::now();
@@ -127,7 +132,7 @@ pub async fn process_musicbrainz_data(
     // Never start a new run under shutdown: the prelude below (multi-GB download, dump
     // discovery, AMQP setup, full artist.jsonl.xz scan) has no natural exit point, and
     // the first per-file check comes far too late for any stop grace period.
-    if shutdown_flag.load(Ordering::SeqCst) {
+    if shutdown.is_cancelled() {
         info!("🛑 Shutdown requested, not starting MusicBrainz extraction");
         return Ok(false);
     }
@@ -144,13 +149,22 @@ pub async fn process_musicbrainz_data(
         s.extraction_status = ExtractionStatus::Running;
     }
 
-    // Download latest MusicBrainz dump if needed
-    let downloader = MbDownloader::new(config.musicbrainz_root.clone(), config.musicbrainz_dump_url.clone());
-    let download_result = downloader.download_latest().await?;
+    // Download latest MusicBrainz dump if needed. The download can take hours, so the
+    // downloader watches `shutdown` itself (between network chunks, during retry and
+    // rate-limit waits) and gives up with `DownloadInterrupted`, removing any partial file.
+    let downloader = MbDownloader::new(config.musicbrainz_root.clone(), config.musicbrainz_dump_url.clone()).with_shutdown(shutdown.clone());
+    let download_result = match downloader.download_latest().await {
+        Ok(result) => result,
+        Err(e) if e.is::<DownloadInterrupted>() => {
+            info!("🛑 Shutdown requested during MusicBrainz download, stopping");
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
 
-    // The download can take hours; do not follow it with the equally long map-building
-    // and per-file passes if shutdown arrived in the meantime.
-    if shutdown_flag.load(Ordering::SeqCst) {
+    // Do not follow a finished download with the equally long map-building and per-file
+    // passes if shutdown arrived in the meantime.
+    if shutdown.is_cancelled() {
         info!("🛑 Shutdown requested after MusicBrainz download, stopping before processing");
         return Ok(false);
     }
@@ -261,9 +275,7 @@ pub async fn process_musicbrainz_data(
     for (data_type, file_path) in &dump_files {
         // Check for shutdown between files — allows graceful exit without waiting
         // for the next (potentially multi-GB) file to finish processing.
-        // Uses AtomicBool instead of Notify::notified() to avoid consuming the
-        // notification permit that the outer select! in run_musicbrainz_loop needs.
-        if shutdown_flag.load(Ordering::SeqCst) {
+        if shutdown.is_cancelled() {
             warn!("🛑 Shutdown requested, stopping MusicBrainz processing between files");
             success = false;
             break;

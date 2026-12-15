@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::{Duration, sleep};
@@ -280,22 +279,6 @@ pub(crate) async fn wait_for_trigger(trigger: &Arc<tokio::sync::Mutex<Option<boo
 pub(crate) async fn reset_status_after_failed_check(state: &Arc<RwLock<ExtractorState>>) {
     let mut s = state.write().await;
     s.extraction_status = ExtractionStatus::Failed;
-}
-
-/// Spawn a task that watches `shutdown` and flips an `AtomicBool` when it fires.
-///
-/// `Notify::notified()` consumes its permit and `notify_waiters()` stores none, so long-running
-/// processing code cannot await the `Notify` directly without stealing the signal from the loop's
-/// outer `select!`. The monitor parks on the `Notify` once (before any multi-hour work) and records
-/// the shutdown in a flag that processing code polls between files without side effects.
-pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let flag_for_monitor = flag.clone();
-    tokio::spawn(async move {
-        shutdown.notified().await;
-        flag_for_monitor.store(true, Ordering::SeqCst);
-    });
-    flag
 }
 
 /// Decide the outcome of an initial (first-run) extraction from whether processing succeeded and
