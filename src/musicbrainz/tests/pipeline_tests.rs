@@ -77,6 +77,8 @@ struct Faults {
     file_complete_fails_for: Option<DataType>,
     /// `extraction_complete` is not confirmed.
     extraction_complete_fails: bool,
+    /// Declaring an exchange fails, as it does when the user may not configure it.
+    setup_exchange_fails: bool,
 }
 
 /// A publisher that records what would have reached the broker instead of talking to one.
@@ -141,6 +143,9 @@ impl RecordingPublisher {
 #[async_trait]
 impl MessagePublisher for RecordingPublisher {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()> {
+        if self.faults.setup_exchange_fails {
+            anyhow::bail!("ACCESS_REFUSED - access to exchange denied");
+        }
         self.event(Event::SetupExchange(data_type));
         Ok(())
     }
@@ -1010,6 +1015,47 @@ async fn test_unreachable_broker_fails_before_any_download() {
     assert!(chain.contains("Failed to establish AMQP connection"), "cause must be kept: {chain}");
     assert_eq!(harness.hits("/"), 0, "the dump server must not be contacted");
     assert_eq!(std::fs::read_dir(harness.root.path()).unwrap().count(), 0, "nothing may be downloaded");
+}
+
+/// The connection opened before the download is closed on every way out of a run, not only
+/// after a full pass, and closed once. Before the fix an exchange the broker refused, a failed
+/// download, an index with no version, and a version that was already complete each returned
+/// without closing it, so every periodic check leaked a connection.
+#[tokio::test]
+async fn test_the_broker_connection_is_closed_on_every_early_return() {
+    fn assert_closed_once(publisher: &RecordingPublisher, what: &str) {
+        let events = publisher.events();
+        assert_eq!(events.last(), Some(&Event::Close), "{what}: {events:?}");
+        assert_eq!(events.iter().filter(|e| **e == Event::Close).count(), 1, "{what}: {events:?}");
+    }
+
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { setup_exchange_fails: true, ..Faults::default() });
+    let run = harness.run(&publisher).await;
+    assert!(run.error().contains("ACCESS_REFUSED"), "{}", run.error());
+    assert_eq!(harness.hits("/"), 0, "a refused exchange stops the run before the download");
+    assert_closed_once(&publisher, "refused exchange");
+
+    harness.serve(&clean_dump(2), &["label"]).await;
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+    assert!(run.error().contains("SHA256 mismatch for label"), "{}", run.error());
+    assert_closed_once(&publisher, "failed download");
+
+    harness.serve_index(r#"<html><body><a href="../">../</a></body></html>"#).await;
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+    assert!(run.error().contains("No version directories found"), "{}", run.error());
+    assert_closed_once(&publisher, "index with no version");
+
+    harness.serve(&clean_dump(2), &[]).await;
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+    assert!(run.succeeded());
+    assert_nothing_published(&publisher);
+    assert_closed_once(&publisher, "version already complete");
 }
 
 /// A broker that stops confirming part-way through a file fails that file: it is not announced

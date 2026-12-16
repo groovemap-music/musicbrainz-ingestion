@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 
 use crate::config::ExtractorConfig;
+use crate::message_queue::MessagePublisher;
 use crate::runtime::{
     BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
     reset_status_after_failed_check, wait_for_trigger,
@@ -124,9 +125,6 @@ pub async fn process_musicbrainz_data(
     force_reprocess: bool,
     mq_factory: Arc<dyn MessageQueueFactory>,
 ) -> Result<bool> {
-    use self::downloader::{DownloadInterrupted, MbDownloader, discover_mb_dump_files};
-    use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
-
     let extraction_started_at = chrono::Utc::now();
 
     // Never start a new run under shutdown: the prelude below (multi-GB download, dump
@@ -155,6 +153,30 @@ pub async fn process_musicbrainz_data(
         .create(&config.amqp_connection, &config.musicbrainz_exchange_prefix)
         .await
         .context("Failed to connect to message queue for MusicBrainz")?;
+
+    // Everything from here on runs with the connection open. It is closed on EVERY way out,
+    // including the early returns (a failed download, a shutdown, an I/O error on the state
+    // marker), not only after a full pass: a connection left open holds a broker slot and a
+    // channel until the process exits, and the loop opens a new one on every check.
+    let outcome = run_with_connection(&config, &state, &shutdown, force_reprocess, &mq, extraction_started_at).await;
+    if let Err(e) = mq.close().await {
+        warn!("⚠️ Failed to close the MusicBrainz message queue connection: {}", e);
+    }
+    outcome
+}
+
+/// The body of [`process_musicbrainz_data`] once the broker is reached: declare the exchanges,
+/// download, and process every file. The caller owns `mq` and closes it whatever this returns.
+async fn run_with_connection(
+    config: &Arc<ExtractorConfig>,
+    state: &Arc<RwLock<ExtractorState>>,
+    shutdown: &CancellationToken,
+    force_reprocess: bool,
+    mq: &Arc<dyn MessagePublisher>,
+    extraction_started_at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    use self::downloader::{DownloadInterrupted, MbDownloader, discover_mb_dump_files};
+    use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
 
     for data_type in DataType::musicbrainz() {
         mq.setup_exchange(data_type).await?;
@@ -488,7 +510,6 @@ pub async fn process_musicbrainz_data(
     } else {
         error!("❌ Skipping extraction_complete broadcast — processing had failures");
     }
-    let _ = mq.close().await;
 
     // Finalize state marker
     {
