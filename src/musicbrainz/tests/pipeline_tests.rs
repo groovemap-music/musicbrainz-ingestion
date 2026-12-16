@@ -1,17 +1,44 @@
-//! End-to-end tests of `process_musicbrainz_data` over fixture dumps: a mocked dump index, real
-//! `.jsonl.xz` files on disk, and a publisher that records what would have reached the broker.
+//! End-to-end tests of the MusicBrainz pipeline. [`process_musicbrainz_data`] and
+//! [`run_musicbrainz_loop`] run for real: the downloader fetches a fake upstream that mockito
+//! serves the way data.metabrainz.org does (a dump index, `SHA256SUMS` and one `.tar.xz` per
+//! entity), the parser, batcher and publisher stages run as in production, and the broker is a
+//! [`RecordingPublisher`] that records everything it is sent and can be told to fail.
+//!
+//! Each test asserts the outcomes that matter downstream: the ids that were published, the
+//! `file_complete` and `extraction_complete` events, the state marker left on disk, the shared
+//! `/health` state, and the run's result, which `main` turns into the process exit status.
+//!
+//! These tests live inside the crate rather than under `tests/` because the downloader's
+//! politeness gap (2 s between requests) and its retry backoff drop to milliseconds only under
+//! `cfg(test)`.
 
 use super::*;
 use crate::message_queue::MessagePublisher;
 use crate::state_marker::StateMarker;
 use crate::types::Message;
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
 const VERSION: &str = "20260101-000001";
+
+/// Every entity, by its upstream tarball name, in the order the downloader fetches them.
+const ENTITIES: [(&str, DataType); 4] = [
+    ("artist", DataType::Artists),
+    ("label", DataType::Labels),
+    ("release-group", DataType::ReleaseGroups),
+    ("release", DataType::Releases),
+];
+
+fn dump_file_name(entity: &str) -> String {
+    format!("{entity}.jsonl.xz")
+}
+
+// ── The fake broker ─────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileComplete {
@@ -23,23 +50,98 @@ struct FileComplete {
 
 #[derive(Debug, Clone)]
 struct ExtractionComplete {
+    version: String,
+    started_at: chrono::DateTime<chrono::Utc>,
     record_counts: HashMap<String, u64>,
     skipped_line_counts: HashMap<String, u64>,
+    data_types: Vec<DataType>,
 }
 
-/// Records every control message and counts data messages instead of talking to a broker.
+/// Every call the pipeline made on the publisher, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    SetupExchange(DataType),
+    Batch(DataType),
+    FileComplete(DataType),
+    ExtractionComplete,
+    Close,
+}
+
+/// Ways the broker can fail.
+#[derive(Debug, Default, Clone, Copy)]
+struct Faults {
+    /// The broker stops confirming messages of this type once it has accepted this many. The
+    /// batch that crosses the limit fails part-way through, as a confirm timeout does.
+    stop_confirming: Option<(DataType, usize)>,
+    /// `file_complete` for this type is not confirmed.
+    file_complete_fails_for: Option<DataType>,
+    /// `extraction_complete` is not confirmed.
+    extraction_complete_fails: bool,
+}
+
+/// A publisher that records what would have reached the broker instead of talking to one.
 #[derive(Default)]
 struct RecordingPublisher {
-    data_messages: Mutex<HashMap<DataType, u64>>,
-    /// The `id` of every data message, per data type, in publish order.
-    published_ids: Mutex<HashMap<DataType, Vec<String>>>,
+    faults: Faults,
+    events: Mutex<Vec<Event>>,
+    /// Every data message the broker accepted, per type, in publish order.
+    published: Mutex<HashMap<DataType, Vec<DataMessage>>>,
     file_completes: Mutex<Vec<FileComplete>>,
     extraction_completes: Mutex<Vec<ExtractionComplete>>,
+    /// The shared state of the run, and the status it showed each time a batch arrived.
+    state: Mutex<Option<Arc<RwLock<ExtractorState>>>>,
+    status_while_publishing: Mutex<Vec<ExtractionStatus>>,
+}
+
+impl RecordingPublisher {
+    fn failing(faults: Faults) -> Arc<Self> {
+        Arc::new(Self { faults, ..Self::default() })
+    }
+
+    fn healthy() -> Arc<Self> {
+        Self::failing(Faults::default())
+    }
+
+    fn event(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn ids(&self, data_type: DataType) -> Vec<String> {
+        self.published
+            .lock()
+            .unwrap()
+            .get(&data_type)
+            .map(|messages| messages.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn published_count(&self) -> usize {
+        self.published.lock().unwrap().values().map(Vec::len).sum()
+    }
+
+    fn file_completes(&self) -> Vec<FileComplete> {
+        let mut file_completes = self.file_completes.lock().unwrap().clone();
+        file_completes.sort_by(|a, b| a.file.cmp(&b.file));
+        file_completes
+    }
+
+    fn file_complete_for(&self, data_type: DataType) -> Option<FileComplete> {
+        self.file_completes().into_iter().find(|f| f.data_type == data_type)
+    }
+
+    fn extraction_completes(&self) -> Vec<ExtractionComplete> {
+        self.extraction_completes.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl MessagePublisher for RecordingPublisher {
-    async fn setup_exchange(&self, _data_type: DataType) -> Result<()> {
+    async fn setup_exchange(&self, data_type: DataType) -> Result<()> {
+        self.event(Event::SetupExchange(data_type));
         Ok(())
     }
 
@@ -48,12 +150,30 @@ impl MessagePublisher for RecordingPublisher {
     }
 
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
-        *self.data_messages.lock().unwrap().entry(data_type).or_default() += messages.len() as u64;
-        self.published_ids.lock().unwrap().entry(data_type).or_default().extend(messages.iter().map(|m| m.id.clone()));
+        let state = self.state.lock().unwrap().clone();
+        if let Some(state) = state {
+            let status = state.read().await.extraction_status;
+            self.status_while_publishing.lock().unwrap().push(status);
+        }
+        self.event(Event::Batch(data_type));
+
+        let limit = self.faults.stop_confirming.filter(|(t, _)| *t == data_type).map(|(_, n)| n);
+        let mut published = self.published.lock().unwrap();
+        let accepted = published.entry(data_type).or_default();
+        for message in messages {
+            if limit.is_some_and(|n| accepted.len() >= n) {
+                anyhow::bail!("Timed out after 30s waiting for publisher confirm");
+            }
+            accepted.push(message);
+        }
         Ok(())
     }
 
     async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+        if self.faults.file_complete_fails_for == Some(data_type) {
+            anyhow::bail!("Message was not acknowledged by broker");
+        }
+        self.event(Event::FileComplete(data_type));
         self.file_completes
             .lock()
             .unwrap()
@@ -63,43 +183,147 @@ impl MessagePublisher for RecordingPublisher {
 
     async fn send_extraction_complete(
         &self,
-        _version: &str,
-        _started_at: chrono::DateTime<chrono::Utc>,
+        version: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
         record_counts: HashMap<String, u64>,
         skipped_line_counts: HashMap<String, u64>,
-        _data_types: &[DataType],
+        data_types: &[DataType],
     ) -> Result<()> {
-        self.extraction_completes.lock().unwrap().push(ExtractionComplete { record_counts, skipped_line_counts });
+        if self.faults.extraction_complete_fails {
+            anyhow::bail!("Failed to send extraction_complete to 1 exchange(s): releases: Message was not acknowledged by broker");
+        }
+        self.event(Event::ExtractionComplete);
+        self.extraction_completes.lock().unwrap().push(ExtractionComplete {
+            version: version.to_string(),
+            started_at,
+            record_counts,
+            skipped_line_counts,
+            data_types: data_types.to_vec(),
+        });
         Ok(())
     }
 
     async fn close(&self) -> Result<()> {
+        self.event(Event::Close);
         Ok(())
     }
 }
 
-struct RecordingFactory(Arc<RecordingPublisher>);
+/// Hands out one publisher per connection, in order; the last one is reused.
+struct RecordingFactory(Mutex<VecDeque<Arc<RecordingPublisher>>>);
+
+impl RecordingFactory {
+    fn serving(publishers: impl IntoIterator<Item = Arc<RecordingPublisher>>) -> Arc<dyn MessageQueueFactory> {
+        Arc::new(Self(Mutex::new(publishers.into_iter().collect())))
+    }
+}
 
 #[async_trait]
 impl MessageQueueFactory for RecordingFactory {
     async fn create(&self, _url: &str, _exchange_prefix: &str) -> Result<Arc<dyn MessagePublisher>> {
-        Ok(self.0.clone())
+        let mut queue = self.0.lock().unwrap();
+        let publisher = if queue.len() > 1 { queue.pop_front() } else { queue.front().cloned() };
+        Ok(publisher.expect("a publisher"))
     }
+}
+
+/// A factory whose broker is unreachable (wrong host, password or user).
+struct UnreachableBrokerFactory;
+
+#[async_trait]
+impl MessageQueueFactory for UnreachableBrokerFactory {
+    async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn MessagePublisher>> {
+        anyhow::bail!("Failed to establish AMQP connection")
+    }
+}
+
+// ── The fake dump ───────────────────────────────────────────────────────────────────────────
+
+/// The `n`th MBID of an entity type. Each type gets its own first group so ids never collide.
+fn mbid(entity: &str, n: usize) -> String {
+    let prefix = match entity {
+        "artist" => "00000000",
+        "label" => "11111111",
+        "release-group" => "22222222",
+        "release" => "33333333",
+        other => panic!("unknown entity {other}"),
+    };
+    format!("{prefix}-0000-4000-8000-{n:012}")
 }
 
 fn artist_line(n: usize) -> String {
     format!(
-        r#"{{"id":"00000000-0000-4000-8000-{n:012}","name":"Artist {n}","sort-name":"{n}, Artist","type":"Person","gender":null,"life-span":{{"begin":null,"end":null,"ended":false}},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}}"#
+        r#"{{"id":"{}","name":"Artist {n}","sort-name":"{n}, Artist","type":"Person","gender":null,"life-span":{{"begin":null,"end":null,"ended":false}},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}}"#,
+        mbid("artist", n)
     )
 }
 
-fn write_xz(path: &Path, content: &str) {
-    let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
-    encoder.write_all(content.as_bytes()).unwrap();
-    std::fs::write(path, encoder.finish().unwrap()).unwrap();
+/// One dump line holding record `n` of `entity`.
+fn record_line(entity: &str, n: usize) -> String {
+    match entity {
+        "artist" => artist_line(n),
+        "label" => format!(r#"{{"id":"{}","name":"Label {n}","type":"Original Production","relations":[]}}"#, mbid(entity, n)),
+        "release-group" => format!(r#"{{"id":"{}","title":"Album {n}","primary-type":"Album","relations":[]}}"#, mbid(entity, n)),
+        "release" => format!(
+            r#"{{"id":"{}","title":"Album {n}","status":"Official","release-group":{{"id":"{}"}},"media":[],"relations":[]}}"#,
+            mbid(entity, n),
+            mbid("release-group", n)
+        ),
+        other => panic!("unknown entity {other}"),
+    }
 }
 
-/// The judge's F1 scenario: an artist file of 10 lines, 3 of them (lines 3, 6 and 9) broken JSON.
+fn expected_ids(entity: &str, count: usize) -> Vec<String> {
+    (1..=count).map(|n| mbid(entity, n)).collect()
+}
+
+/// The lines of each entity file, by tarball entity name.
+type Dump = Vec<(&'static str, Vec<String>)>;
+
+/// A dump in which every entity file holds `records` good records.
+fn clean_dump(records: usize) -> Dump {
+    ENTITIES.iter().map(|(entity, _)| (*entity, (1..=records).map(|n| record_line(entity, n)).collect())).collect()
+}
+
+/// `dump` with the lines of one entity file replaced.
+fn with_lines(mut dump: Dump, entity: &str, lines: Vec<String>) -> Dump {
+    dump.iter_mut().find(|(e, _)| *e == entity).expect("entity in dump").1 = lines;
+    dump
+}
+
+fn jsonl(lines: &[String]) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn xz(content: &[u8]) -> Vec<u8> {
+    let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// An upstream `{entity}.tar.xz`: a `TIMESTAMP` file, then the entity's JSONL at
+/// `mbdump/{entity}`, as in the real MusicBrainz JSON dumps.
+fn tarball(entity: &str, lines: &[String]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, data) in [
+        ("TIMESTAMP".to_string(), b"2026-01-01 00:00:01.000000+00\n".to_vec()),
+        (format!("mbdump/{entity}"), jsonl(lines).into_bytes()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, data.as_slice()).unwrap();
+    }
+    xz(&builder.into_inner().unwrap())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The judge's F1 scenario: an artist file of 10 lines, 3 of them
+/// (lines 3, 6 and 9) cut off mid-object.
 fn broken_json_artist_lines() -> Vec<String> {
     (1..=10)
         .map(|n| {
@@ -120,47 +344,374 @@ fn not_a_record_artist_lines() -> Vec<String> {
     lines
 }
 
-/// Writes `artist_lines` as the artist file. The other entity files are present and empty.
-fn write_dump(root: &Path, artist_lines: &[String]) {
-    let version_dir = root.join(VERSION);
-    std::fs::create_dir_all(&version_dir).unwrap();
-    write_xz(&version_dir.join("artist.jsonl.xz"), &(artist_lines.join("\n") + "\n"));
-    for entity in ["label", "release-group", "release"] {
-        write_xz(&version_dir.join(format!("{entity}.jsonl.xz")), "");
+// ── The harness ─────────────────────────────────────────────────────────────────────────────
+
+/// One `MUSICBRAINZ_ROOT` and the fake upstream it downloads from. Runs against the same
+/// harness share the root, so a second run sees what the first one left on disk.
+struct Harness {
+    root: TempDir,
+    server: mockito::ServerGuard,
+    mocks: Vec<mockito::Mock>,
+    /// Requests served, by path, over the whole life of the harness.
+    hits: Arc<Mutex<HashMap<String, usize>>>,
+    max_skipped_lines: u64,
+}
+
+/// What one call to `process_musicbrainz_data` returned and left behind in the shared state.
+struct Run {
+    result: Result<bool>,
+    state: Arc<RwLock<ExtractorState>>,
+}
+
+impl Run {
+    fn succeeded(&self) -> bool {
+        *self.result.as_ref().expect("the run returned an error")
+    }
+
+    fn error(&self) -> String {
+        format!("{:#}", self.result.as_ref().expect_err("the run returned Ok"))
     }
 }
 
-struct Run {
-    success: bool,
-    publisher: Arc<RecordingPublisher>,
-    state: Arc<RwLock<ExtractorState>>,
-    marker: StateMarker,
+impl Harness {
+    async fn new() -> Self {
+        Self {
+            root: TempDir::new().unwrap(),
+            server: mockito::Server::new_async().await,
+            mocks: Vec::new(),
+            hits: Arc::default(),
+            max_skipped_lines: 0,
+        }
+    }
+
+    fn config(&self) -> Arc<ExtractorConfig> {
+        Arc::new(ExtractorConfig {
+            musicbrainz_root: self.root.path().to_path_buf(),
+            musicbrainz_dump_url: format!("{}/", self.server.url()),
+            max_skipped_lines: self.max_skipped_lines,
+            // Several batches per file, so a broker failure can land part-way through one.
+            batch_size: 2,
+            ..ExtractorConfig::default()
+        })
+    }
+
+    async fn route(&mut self, path: String, body: Vec<u8>) {
+        let hits = self.hits.clone();
+        let key = path.clone();
+        let mock = self
+            .server
+            .mock("GET", path.as_str())
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                *hits.lock().unwrap().entry(key.clone()).or_default() += 1;
+                body.clone()
+            })
+            .create_async()
+            .await;
+        self.mocks.push(mock);
+    }
+
+    /// Serve only a dump index page.
+    async fn serve_index(&mut self, html: &str) {
+        self.server.reset();
+        self.mocks.clear();
+        self.route("/".to_string(), html.as_bytes().to_vec()).await;
+    }
+
+    /// Serve `dump` as the latest version upstream. The `SHA256SUMS` line of every entity in
+    /// `bad_checksum` does not match its tarball.
+    async fn serve(&mut self, dump: &Dump, bad_checksum: &[&str]) {
+        self.serve_index(&format!(r#"<html><body><a href="../">../</a> <a href="{VERSION}/">{VERSION}/</a></body></html>"#))
+            .await;
+        let mut sums = String::new();
+        for (entity, lines) in dump {
+            let tarball = tarball(entity, lines);
+            let hash = if bad_checksum.contains(entity) {
+                sha256_hex(b"some other bytes")
+            } else {
+                sha256_hex(&tarball)
+            };
+            sums.push_str(&format!("{hash} *{entity}.tar.xz\n"));
+            self.route(format!("/{VERSION}/{entity}.tar.xz"), tarball).await;
+        }
+        self.route(format!("/{VERSION}/SHA256SUMS"), sums.into_bytes()).await;
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    fn tarball_hits(&self, entity: &str) -> usize {
+        self.hits(&format!("/{VERSION}/{entity}.tar.xz"))
+    }
+
+    fn version_dir(&self) -> PathBuf {
+        self.root.path().join(VERSION)
+    }
+
+    /// Write `dump` straight into the version directory, as an earlier download would have.
+    fn write_local(&self, dump: &Dump) {
+        std::fs::create_dir_all(self.version_dir()).unwrap();
+        for (entity, lines) in dump {
+            std::fs::write(self.version_dir().join(dump_file_name(entity)), xz(jsonl(lines).as_bytes())).unwrap();
+        }
+    }
+
+    async fn marker(&self) -> Option<StateMarker> {
+        StateMarker::load(&StateMarker::musicbrainz_file_path(self.root.path(), VERSION)).await.unwrap()
+    }
+
+    async fn run(&self, publisher: &Arc<RecordingPublisher>) -> Run {
+        self.run_with(publisher, false).await
+    }
+
+    async fn run_with(&self, publisher: &Arc<RecordingPublisher>, force_reprocess: bool) -> Run {
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        *publisher.state.lock().unwrap() = Some(state.clone());
+        let factory = RecordingFactory::serving([publisher.clone()]);
+        let result = process_musicbrainz_data(self.config(), state.clone(), CancellationToken::new(), force_reprocess, factory).await;
+        Run { result, state }
+    }
+
+    /// Run the service loop as `main` does. After a successful first run the loop parks until
+    /// the next periodic check; it is stopped with a shutdown as soon as it gets there.
+    async fn run_loop(&self, publisher: &Arc<RecordingPublisher>) -> (Result<()>, ExtractionStatus) {
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        *publisher.state.lock().unwrap() = Some(state.clone());
+        let shutdown = CancellationToken::new();
+        let trigger = Arc::new(tokio::sync::Mutex::new(None));
+        let handle = tokio::spawn(run_musicbrainz_loop(
+            self.config(),
+            state.clone(),
+            shutdown.clone(),
+            false,
+            RecordingFactory::serving([publisher.clone()]),
+            trigger,
+        ));
+
+        wait_until("the loop to stop or park", || async {
+            handle.is_finished() || state.read().await.extraction_status == ExtractionStatus::Waiting
+        })
+        .await;
+        shutdown.cancel();
+        let result = handle.await.unwrap();
+        let status = state.read().await.extraction_status;
+        (result, status)
+    }
 }
 
-async fn run_pipeline(max_skipped_lines: u64, artist_lines: &[String]) -> Run {
-    let root = TempDir::new().unwrap();
-    write_dump(root.path(), artist_lines);
+async fn wait_until<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !condition().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
 
-    let mut server = mockito::Server::new_async().await;
-    let index = format!(r#"<html><body><a href="{VERSION}/">{VERSION}/</a></body></html>"#);
-    let _index = server.mock("GET", "/").with_status(200).with_body(index).create_async().await;
+/// Nothing was published or announced; at most the exchanges were declared and the connection
+/// closed.
+fn assert_nothing_published(publisher: &RecordingPublisher) {
+    let events = publisher.events();
+    assert!(events.iter().all(|e| matches!(e, Event::SetupExchange(_) | Event::Close)), "{events:?}");
+    assert_eq!(publisher.published_count(), 0);
+}
 
-    let config = Arc::new(ExtractorConfig {
-        musicbrainz_root: root.path().to_path_buf(),
-        musicbrainz_dump_url: format!("{}/", server.url()),
-        max_skipped_lines,
-        ..ExtractorConfig::default()
-    });
+fn assert_file_status(marker: &StateMarker, entity: &str, completed: bool) {
+    let status = marker.processing_phase.progress_by_file.get(&dump_file_name(entity)).map(|s| s.status);
+    if completed {
+        assert_eq!(status, Some(PhaseStatus::Completed), "{entity} must be marked Completed");
+    } else {
+        assert_ne!(status, Some(PhaseStatus::Completed), "{entity} must not be marked Completed");
+    }
+}
+
+fn completed_files(entities: &[&str]) -> HashSet<String> {
+    entities.iter().map(|e| dump_file_name(e)).collect()
+}
+
+// ── Clean dump ──────────────────────────────────────────────────────────────────────────────
+
+/// A clean dump is downloaded once, every record is published once under its own MBID with the
+/// dump version, each file is announced after its own records, the version is announced after
+/// every file, and the marker, /health state and result all say Completed.
+#[tokio::test]
+async fn test_clean_dump_is_published_announced_and_marked_complete() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(3), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+
+    // Every tarball was fetched once, after one index and one SHA256SUMS fetch.
+    assert_eq!(harness.hits("/"), 1);
+    assert_eq!(harness.hits(&format!("/{VERSION}/SHA256SUMS")), 1);
+    for (entity, _) in ENTITIES {
+        assert_eq!(harness.tarball_hits(entity), 1, "{entity}");
+    }
+
+    // Published: every record, once, in file order, stamped with the dump version.
+    for (entity, data_type) in ENTITIES {
+        assert_eq!(publisher.ids(data_type), expected_ids(entity, 3), "{entity}");
+    }
+    assert!(publisher.published.lock().unwrap().values().flatten().all(|m| m.dump_version == VERSION && !m.sha256.is_empty()));
+
+    // Order: every exchange declared before anything is sent, each file announced after its own
+    // records, the version announced after every file, the connection closed last.
+    let events = publisher.events();
+    let position = |event: Event| events.iter().position(|e| *e == event).unwrap_or_else(|| panic!("{event:?} missing from {events:?}"));
+    let first_batch = events.iter().position(|e| matches!(e, Event::Batch(_))).unwrap();
+    for (_, data_type) in ENTITIES {
+        assert!(position(Event::SetupExchange(data_type)) < first_batch, "{events:?}");
+        let last_batch = events.iter().rposition(|e| *e == Event::Batch(data_type)).unwrap();
+        assert!(last_batch < position(Event::FileComplete(data_type)), "{events:?}");
+        assert!(position(Event::FileComplete(data_type)) < position(Event::ExtractionComplete), "{events:?}");
+    }
+    assert_eq!(events.last(), Some(&Event::Close));
+    assert_eq!(events.iter().filter(|e| **e == Event::ExtractionComplete).count(), 1);
+
+    // file_complete: one per file, with its record count and no skipped lines.
+    let mut expected: Vec<FileComplete> = ENTITIES
+        .iter()
+        .map(|(entity, data_type)| FileComplete { data_type: *data_type, file: dump_file_name(entity), total_processed: 3, skipped_lines: 0 })
+        .collect();
+    expected.sort_by(|a, b| a.file.cmp(&b.file));
+    assert_eq!(publisher.file_completes(), expected);
+
+    // extraction_complete: once, for this version, to every MusicBrainz exchange, with every
+    // type's count, stamped with the processing start the marker recorded.
+    let marker = harness.marker().await.expect("state marker written");
+    let extraction_completes = publisher.extraction_completes();
+    assert_eq!(extraction_completes.len(), 1);
+    let complete = &extraction_completes[0];
+    assert_eq!(complete.version, VERSION);
+    assert_eq!(complete.data_types, DataType::musicbrainz());
+    assert_eq!(Some(complete.started_at), marker.processing_phase.started_at);
+    for (_, data_type) in ENTITIES {
+        assert_eq!(complete.record_counts[data_type.as_str()], 3, "{data_type}");
+        assert_eq!(complete.skipped_line_counts[data_type.as_str()], 0, "{data_type}");
+    }
+
+    // Marker: the version is done, every file is done with its count.
+    assert_eq!(marker.current_version, VERSION);
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(marker.processing_phase.status, PhaseStatus::Completed);
+    assert_eq!(marker.processing_phase.files_processed, 4);
+    assert_eq!(marker.processing_phase.records_extracted, 12);
+    for (entity, _) in ENTITIES {
+        let file = &marker.processing_phase.progress_by_file[&dump_file_name(entity)];
+        assert_eq!(file.status, PhaseStatus::Completed, "{entity}");
+        assert_eq!(file.records_extracted, 3, "{entity}");
+        assert_eq!(file.messages_published, 3, "{entity}");
+    }
+
+    // /health state: Running while publishing, Completed at the end, with true totals.
+    let statuses = publisher.status_while_publishing.lock().unwrap().clone();
+    assert!(!statuses.is_empty() && statuses.iter().all(|s| *s == ExtractionStatus::Running), "{statuses:?}");
+    let state = run.state.read().await;
+    assert_eq!(state.extraction_status, ExtractionStatus::Completed);
+    for (_, data_type) in ENTITIES {
+        assert_eq!(state.extraction_progress.get(data_type), 3, "{data_type}");
+    }
+    assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group", "release"]));
+    assert!(state.active_connections.is_empty());
+    assert_eq!(state.error_count, 0);
+    assert_eq!(state.skipped_lines.total(), 0);
+}
+
+/// A version that is already complete is neither downloaded nor published again: the second run
+/// fetches the index, finds the marker, and reports Completed with nothing sent.
+#[tokio::test]
+async fn test_a_completed_version_is_not_downloaded_or_published_again() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+
+    let second = RecordingPublisher::healthy();
+    let run = harness.run(&second).await;
+
+    assert!(run.succeeded());
+    assert_eq!(harness.hits("/"), 2);
+    for (entity, _) in ENTITIES {
+        assert_eq!(harness.tarball_hits(entity), 1, "{entity} must not be downloaded again");
+    }
+    assert_nothing_published(&second);
+    assert!(second.extraction_completes().is_empty());
+    assert_eq!(run.state.read().await.extraction_status, ExtractionStatus::Completed);
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+}
+
+/// `force_reprocess` publishes and announces a completed version again, under a new marker.
+#[tokio::test]
+async fn test_force_reprocess_publishes_a_completed_version_again() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+
+    let second = RecordingPublisher::healthy();
+    let run = harness.run_with(&second, true).await;
+
+    assert!(run.succeeded());
+    for (entity, data_type) in ENTITIES {
+        assert_eq!(second.ids(data_type), expected_ids(entity, 2), "{entity}");
+        assert_eq!(harness.tarball_hits(entity), 1, "{entity} must not be downloaded again");
+    }
+    assert_eq!(second.file_completes().len(), 4);
+    assert_eq!(second.extraction_completes().len(), 1);
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+}
+
+/// The service loop: a clean first run leaves /health at Waiting while it parks until the next
+/// check, and a shutdown then ends it with Ok, so `main` exits 0.
+#[tokio::test]
+async fn test_clean_first_run_parks_the_loop_and_shutdown_exits_cleanly() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let (result, status) = harness.run_loop(&publisher).await;
+
+    result.expect("a clean run followed by a shutdown must end the loop with Ok");
+    assert_eq!(status, ExtractionStatus::Waiting);
+    assert_eq!(publisher.extraction_completes().len(), 1);
+}
+
+/// A triggered run that fails keeps /health at Failed through the wait that follows, instead of
+/// being rewritten to Waiting, which observers read as success.
+#[tokio::test]
+async fn test_a_failed_triggered_run_stays_failed_while_the_loop_waits() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let first = RecordingPublisher::healthy();
+    let second = RecordingPublisher::failing(Faults { extraction_complete_fails: true, ..Faults::default() });
+
     let state = Arc::new(RwLock::new(ExtractorState::default()));
-    let publisher = Arc::new(RecordingPublisher::default());
-    let factory: Arc<dyn MessageQueueFactory> = Arc::new(RecordingFactory(publisher.clone()));
+    let shutdown = CancellationToken::new();
+    let trigger = Arc::new(tokio::sync::Mutex::new(None));
+    let factory = RecordingFactory::serving([first.clone(), second.clone()]);
+    let handle = tokio::spawn(run_musicbrainz_loop(harness.config(), state.clone(), shutdown.clone(), false, factory, trigger.clone()));
 
-    let success = process_musicbrainz_data(config, state.clone(), CancellationToken::new(), false, factory).await.unwrap();
+    wait_until("the first run to finish", || async { state.read().await.extraction_status == ExtractionStatus::Waiting }).await;
+    *trigger.lock().await = Some(true);
+    wait_until("the triggered run to close its connection", || async { second.events().contains(&Event::Close) }).await;
+    // Let the loop go round to its next wait.
+    sleep(Duration::from_millis(200)).await;
 
-    let marker_path = StateMarker::musicbrainz_file_path(root.path(), VERSION);
-    let marker = StateMarker::load(&marker_path).await.unwrap().expect("state marker written");
-    Run { success, publisher, state, marker }
+    assert!(!handle.is_finished(), "a failed triggered run must not end the service");
+    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
+    assert_eq!(second.file_completes().len(), 4, "the forced run republished every file");
+    assert_ne!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+
+    shutdown.cancel();
+    handle.await.unwrap().expect("shutdown ends the loop with Ok");
 }
+
+// ── Dirty dump ──────────────────────────────────────────────────────────────────────────────
 
 /// Under the default limit of 0, unparsable lines fail the artist file: it is not announced
 /// complete, not marked done, the extraction is not announced complete, and the run fails. The
@@ -169,53 +720,59 @@ async fn run_pipeline(max_skipped_lines: u64, artist_lines: &[String]) -> Run {
 /// and extraction_complete, and recorded nothing about the 3 lost lines anywhere.
 #[tokio::test]
 async fn test_skipped_lines_fail_the_file_under_the_default_limit() {
-    let run = run_pipeline(0, &broken_json_artist_lines()).await;
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", broken_json_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
 
-    assert!(!run.success, "a file with unparsable lines must fail the run under the default limit");
+    let run = harness.run(&publisher).await;
 
-    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
-    assert!(
-        !file_completes.iter().any(|f| f.data_type == DataType::Artists),
-        "file_complete must not announce a file that lost lines: {file_completes:?}"
-    );
+    assert!(!run.succeeded(), "a file with unparsable lines must fail the run under the default limit");
+    assert_eq!(publisher.file_complete_for(DataType::Artists), None, "file_complete must not announce a file that lost lines");
     // The clean files still complete, and say they skipped nothing.
+    let file_completes = publisher.file_completes();
     assert_eq!(file_completes.len(), 3, "{file_completes:?}");
-    assert!(file_completes.iter().all(|f| f.skipped_lines == 0));
-    assert!(run.publisher.extraction_completes.lock().unwrap().is_empty(), "extraction_complete must not be sent");
+    assert!(file_completes.iter().all(|f| f.skipped_lines == 0 && f.total_processed == 2));
+    assert!(publisher.extraction_completes().is_empty(), "extraction_complete must not be sent");
 
     let state = run.state.read().await;
     assert_eq!(state.extraction_status, ExtractionStatus::Failed);
     assert_eq!(state.skipped_lines.artists, 3);
     assert_eq!(state.skipped_lines.total(), 3);
-    assert!(!state.completed_files.contains("artist.jsonl.xz"));
+    assert_eq!(state.completed_files, completed_files(&["label", "release-group", "release"]));
 
-    let artist = &run.marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    let marker = harness.marker().await.unwrap();
+    let artist = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
     assert_ne!(artist.status, PhaseStatus::Completed);
     assert_eq!(artist.skipped_lines, 3);
     assert_eq!(artist.first_skipped_lines, vec![3, 6, 9]);
-    assert_eq!(run.marker.processing_phase.skipped_lines, 3);
+    assert_eq!(marker.processing_phase.skipped_lines, 3);
     assert!(
-        run.marker.processing_phase.errors.iter().any(|e| e.contains("artist.jsonl.xz") && e.contains("3 unparsable line(s)")),
+        marker.processing_phase.errors.iter().any(|e| e.contains("artist.jsonl.xz") && e.contains("3 unparsable line(s)")),
         "{:?}",
-        run.marker.processing_phase.errors
+        marker.processing_phase.errors
     );
-    assert_ne!(run.marker.summary.overall_status, PhaseStatus::Completed);
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
 }
 
 /// With the limit raised to tolerate them, the file completes, and both completion events carry
 /// the skipped count alongside the record count, as does the state marker.
 #[tokio::test]
 async fn test_skipped_lines_within_the_limit_are_reported_in_completion_events() {
-    let run = run_pipeline(3, &broken_json_artist_lines()).await;
+    let mut harness = Harness::new().await;
+    harness.max_skipped_lines = 3;
+    harness.serve(&with_lines(clean_dump(2), "artist", broken_json_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
 
-    assert!(run.success);
-    assert_eq!(run.publisher.data_messages.lock().unwrap()[&DataType::Artists], 7);
+    let run = harness.run(&publisher).await;
 
-    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
-    let artist = file_completes.iter().find(|f| f.data_type == DataType::Artists).expect("artist file_complete");
-    assert_eq!(artist, &FileComplete { data_type: DataType::Artists, file: "artist.jsonl.xz".to_string(), total_processed: 7, skipped_lines: 3 });
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Artists), [1, 2, 4, 5, 7, 8, 10].map(|n| mbid("artist", n)));
+    assert_eq!(
+        publisher.file_complete_for(DataType::Artists),
+        Some(FileComplete { data_type: DataType::Artists, file: "artist.jsonl.xz".to_string(), total_processed: 7, skipped_lines: 3 })
+    );
 
-    let extraction_completes = run.publisher.extraction_completes.lock().unwrap().clone();
+    let extraction_completes = publisher.extraction_completes();
     assert_eq!(extraction_completes.len(), 1);
     assert_eq!(extraction_completes[0].record_counts["artists"], 7);
     assert_eq!(extraction_completes[0].skipped_line_counts["artists"], 3);
@@ -223,11 +780,12 @@ async fn test_skipped_lines_within_the_limit_are_reported_in_completion_events()
         assert_eq!(extraction_completes[0].skipped_line_counts[entity], 0, "{entity}");
     }
 
-    let artist_status = &run.marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    let marker = harness.marker().await.unwrap();
+    let artist_status = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
     assert_eq!(artist_status.status, PhaseStatus::Completed);
     assert_eq!(artist_status.records_extracted, 7);
     assert_eq!(artist_status.skipped_lines, 3);
-    assert_eq!(run.marker.summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
     assert_eq!(run.state.read().await.skipped_lines.artists, 3);
 }
 
@@ -237,14 +795,19 @@ async fn test_skipped_lines_within_the_limit_are_reported_in_completion_events()
 /// file_complete counted 7 good records.
 #[tokio::test]
 async fn test_lines_that_are_not_records_fail_the_file_under_the_default_limit() {
-    let run = run_pipeline(0, &not_a_record_artist_lines()).await;
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", not_a_record_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
 
-    assert!(!run.success, "a file with lines that are not records must fail the run under the default limit");
-    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
-    assert!(!file_completes.iter().any(|f| f.data_type == DataType::Artists), "{file_completes:?}");
-    assert!(run.publisher.extraction_completes.lock().unwrap().is_empty(), "extraction_complete must not be sent");
+    let run = harness.run(&publisher).await;
 
-    let artist = &run.marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    assert!(!run.succeeded(), "a file with lines that are not records must fail the run under the default limit");
+    assert_eq!(publisher.file_complete_for(DataType::Artists), None);
+    assert!(publisher.extraction_completes().is_empty(), "extraction_complete must not be sent");
+    assert!(!publisher.ids(DataType::Artists).iter().any(|id| id == "unknown"));
+
+    let marker = harness.marker().await.unwrap();
+    let artist = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
     assert_eq!(artist.skipped_lines, 4);
     assert_eq!(artist.first_skipped_lines, vec![4, 5, 6, 7]);
     assert_eq!(run.state.read().await.skipped_lines.artists, 4);
@@ -254,54 +817,354 @@ async fn test_lines_that_are_not_records_fail_the_file_under_the_default_limit()
 /// own MBIDs, and both completion events count 3 records and 4 skipped lines.
 #[tokio::test]
 async fn test_lines_that_are_not_records_are_never_published() {
-    let run = run_pipeline(4, &not_a_record_artist_lines()).await;
+    let mut harness = Harness::new().await;
+    harness.max_skipped_lines = 4;
+    harness.serve(&with_lines(clean_dump(2), "artist", not_a_record_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
 
-    assert!(run.success);
-    let published = run.publisher.published_ids.lock().unwrap()[&DataType::Artists].clone();
-    assert_eq!(published, ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"]);
+    let run = harness.run(&publisher).await;
 
-    let file_completes = run.publisher.file_completes.lock().unwrap().clone();
-    let artist = file_completes.iter().find(|f| f.data_type == DataType::Artists).expect("artist file_complete");
-    assert_eq!(artist, &FileComplete { data_type: DataType::Artists, file: "artist.jsonl.xz".to_string(), total_processed: 3, skipped_lines: 4 });
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Artists), expected_ids("artist", 3));
+    assert_eq!(
+        publisher.file_complete_for(DataType::Artists),
+        Some(FileComplete { data_type: DataType::Artists, file: "artist.jsonl.xz".to_string(), total_processed: 3, skipped_lines: 4 })
+    );
 
-    let extraction_completes = run.publisher.extraction_completes.lock().unwrap().clone();
+    let extraction_completes = publisher.extraction_completes();
     assert_eq!(extraction_completes.len(), 1);
     assert_eq!(extraction_completes[0].record_counts["artists"], 3);
     assert_eq!(extraction_completes[0].skipped_line_counts["artists"], 4);
 }
 
-/// A factory whose broker is unreachable (wrong host, password or user).
-struct UnreachableBrokerFactory;
+/// The service loop: a dirty first run ends the loop with an error and /health at Failed, so
+/// `main` exits non-zero after its cooldown instead of parking as if the version were done.
+#[tokio::test]
+async fn test_dirty_first_run_fails_the_service() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", broken_json_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
 
-#[async_trait]
-impl MessageQueueFactory for UnreachableBrokerFactory {
-    async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn MessagePublisher>> {
-        anyhow::bail!("Failed to establish AMQP connection")
-    }
+    let (result, status) = harness.run_loop(&publisher).await;
+
+    let err = result.expect_err("a failed first run must end the loop with an error");
+    assert!(format!("{err:#}").contains("Initial MusicBrainz processing failed"), "{err:#}");
+    assert_eq!(status, ExtractionStatus::Failed);
+    assert!(publisher.extraction_completes().is_empty());
 }
+
+// ── Corrupt dump ────────────────────────────────────────────────────────────────────────────
+
+/// A tarball whose bytes do not match SHA256SUMS is retried, then fails the run before anything
+/// is published or a marker is written, and leaves no file behind for that entity. Once upstream
+/// serves good bytes the next run fetches only what is missing and completes.
+#[tokio::test]
+async fn test_checksum_mismatch_fails_before_anything_is_published_and_recovers() {
+    let mut harness = Harness::new().await;
+    let dump = clean_dump(2);
+    harness.serve(&dump, &["label"]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.error().contains("SHA256 mismatch for label"), "{}", run.error());
+    assert_eq!(harness.tarball_hits("label"), 3, "a mismatch is retried");
+    assert_eq!(harness.tarball_hits("release-group"), 0, "the download stops at the first bad entity");
+    assert_nothing_published(&publisher);
+    assert!(harness.marker().await.is_none(), "no marker for a version that was never downloaded");
+    assert!(harness.version_dir().join("artist.jsonl.xz").exists());
+    let label_files: Vec<_> = std::fs::read_dir(harness.version_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("label"))
+        .collect();
+    assert!(label_files.is_empty(), "no final or partial label file may be left: {label_files:?}");
+
+    // Upstream fixed: only the missing entities are fetched, and the version completes.
+    harness.serve(&dump, &[]).await;
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(harness.tarball_hits("artist"), 1, "a verified entity is not downloaded again");
+    assert_eq!(harness.tarball_hits("label"), 4);
+    for (entity, data_type) in ENTITIES {
+        assert_eq!(publisher.ids(data_type), expected_ids(entity, 2), "{entity}");
+    }
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+}
+
+/// The service loop: a corrupt download ends the loop with an error and /health at Failed.
+#[tokio::test]
+async fn test_corrupt_download_fails_the_service() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &["release"]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let (result, status) = harness.run_loop(&publisher).await;
+
+    let err = result.expect_err("a failed download must end the loop with an error");
+    assert!(format!("{err:#}").contains("SHA256 mismatch for release"), "{err:#}");
+    assert_eq!(status, ExtractionStatus::Failed);
+    assert_nothing_published(&publisher);
+}
+
+/// A dump file on disk that is cut short (a truncated xz stream) fails that file: whatever was
+/// read before the damage is not announced, the file is not marked done, the version is not
+/// announced, and the run fails. The other files complete.
+#[tokio::test]
+async fn test_truncated_dump_file_fails_that_file_only() {
+    let mut harness = Harness::new().await;
+    let dump = with_lines(clean_dump(2), "release", (1..=500).map(|n| record_line("release", n)).collect());
+    harness.serve(&dump, &[]).await;
+    harness.write_local(&dump);
+    let release_path = harness.version_dir().join("release.jsonl.xz");
+    let bytes = std::fs::read(&release_path).unwrap();
+    std::fs::write(&release_path, &bytes[..bytes.len() / 2]).unwrap();
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded(), "a truncated dump file must fail the run");
+    for (entity, _) in ENTITIES {
+        assert_eq!(harness.tarball_hits(entity), 0, "{entity}: the local files are used as they are");
+    }
+    assert_eq!(publisher.file_complete_for(DataType::Releases), None);
+    assert_eq!(publisher.file_completes().len(), 3);
+    assert!(publisher.extraction_completes().is_empty());
+
+    let marker = harness.marker().await.unwrap();
+    assert_file_status(&marker, "release", false);
+    for entity in ["artist", "label", "release-group"] {
+        assert_file_status(&marker, entity, true);
+    }
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+
+    let state = run.state.read().await;
+    assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+    assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group"]));
+    assert!(state.active_connections.is_empty());
+}
+
+// ── Empty dump ──────────────────────────────────────────────────────────────────────────────
+
+/// An index that lists no dump version fails the run: there is nothing to download, so nothing
+/// is published, announced or marked.
+#[tokio::test]
+async fn test_an_index_with_no_dump_versions_fails_without_publishing() {
+    let mut harness = Harness::new().await;
+    harness.serve_index(r#"<html><body><a href="../">../</a> <a href="LATEST">LATEST</a></body></html>"#).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.error().contains("No version directories found"), "{}", run.error());
+    assert_nothing_published(&publisher);
+    assert!(harness.marker().await.is_none());
+    assert_eq!(std::fs::read_dir(harness.root.path()).unwrap().count(), 0, "nothing may be written");
+
+    let (result, status) = harness.run_loop(&RecordingPublisher::healthy()).await;
+    assert!(result.is_err());
+    assert_eq!(status, ExtractionStatus::Failed);
+}
+
+/// An entity file with no records must not be announced as a complete extraction of zero
+/// records: a consumer answers `extraction_complete` by purging rows it did not just receive, so
+/// that would empty its table. F9 (gm-musicbrainz-ingestion-95b) fixes this; it is the only
+/// empty-dump behaviour this harness found still wrong.
+#[tokio::test]
+#[ignore = "F9 (gm-musicbrainz-ingestion-95b): an empty entity file is still announced complete"]
+async fn test_an_empty_entity_file_is_not_announced_complete() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "label", Vec::new()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.file_complete_for(DataType::Labels), None);
+    assert!(publisher.extraction_completes().is_empty());
+    let marker = harness.marker().await.unwrap();
+    assert_file_status(&marker, "label", false);
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+}
+
+// ── Broker failures ─────────────────────────────────────────────────────────────────────────
 
 /// The broker is contacted BEFORE the multi-GB download: an unreachable broker fails the run at
 /// once, with the connection cause, and the dump server is never touched. Before the fix the
 /// download (and recompression) ran first, so a bad host or password surfaced hours in.
 #[tokio::test]
 async fn test_unreachable_broker_fails_before_any_download() {
-    let root = TempDir::new().unwrap();
-    let mut server = mockito::Server::new_async().await;
-    let index = server.mock("GET", "/").with_status(200).with_body("").expect(0).create_async().await;
-
-    let config = Arc::new(ExtractorConfig {
-        musicbrainz_root: root.path().to_path_buf(),
-        musicbrainz_dump_url: format!("{}/", server.url()),
-        ..ExtractorConfig::default()
-    });
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
     let state = Arc::new(RwLock::new(ExtractorState::default()));
-    let factory: Arc<dyn MessageQueueFactory> = Arc::new(UnreachableBrokerFactory);
 
-    let err = process_musicbrainz_data(config, state, CancellationToken::new(), false, factory).await.unwrap_err();
+    let err = process_musicbrainz_data(harness.config(), state, CancellationToken::new(), false, Arc::new(UnreachableBrokerFactory))
+        .await
+        .unwrap_err();
 
     let chain = format!("{err:#}");
     assert!(chain.contains("Failed to connect to message queue for MusicBrainz"), "{chain}");
     assert!(chain.contains("Failed to establish AMQP connection"), "cause must be kept: {chain}");
-    index.assert_async().await;
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0, "nothing may be downloaded");
+    assert_eq!(harness.hits("/"), 0, "the dump server must not be contacted");
+    assert_eq!(std::fs::read_dir(harness.root.path()).unwrap().count(), 0, "nothing may be downloaded");
+}
+
+/// A broker that stops confirming part-way through a file fails that file: it is not announced
+/// or marked done, the version is not announced, the error is counted, and the run fails. The
+/// next run publishes that file again, in full, without re-sending the files that completed,
+/// and announces the version with every type's true count.
+#[tokio::test]
+async fn test_broker_that_stops_confirming_fails_the_file_and_the_next_run_completes_it() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded(), "a file the broker did not take must fail the run");
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 2));
+    assert_eq!(publisher.file_complete_for(DataType::Releases), None);
+    assert_eq!(publisher.file_completes().len(), 3);
+    assert!(publisher.extraction_completes().is_empty());
+    assert_eq!(publisher.events().last(), Some(&Event::Close));
+
+    let marker = harness.marker().await.unwrap();
+    assert_file_status(&marker, "release", false);
+    for entity in ["artist", "label", "release-group"] {
+        assert_file_status(&marker, entity, true);
+    }
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+
+    {
+        let state = run.state.read().await;
+        assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+        assert!(state.error_count >= 1, "a publish failure must be counted");
+        assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group"]));
+        assert!(state.active_connections.is_empty());
+    }
+
+    // The broker recovers.
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 5), "the failed file is published again, in full");
+    for data_type in [DataType::Artists, DataType::Labels, DataType::ReleaseGroups] {
+        assert!(publisher.ids(data_type).is_empty(), "{data_type} completed before and must not be re-sent");
+    }
+    assert_eq!(
+        publisher.file_completes(),
+        vec![FileComplete { data_type: DataType::Releases, file: "release.jsonl.xz".to_string(), total_processed: 5, skipped_lines: 0 }]
+    );
+    let extraction_completes = publisher.extraction_completes();
+    assert_eq!(extraction_completes.len(), 1);
+    for (_, data_type) in ENTITIES {
+        assert_eq!(extraction_completes[0].record_counts[data_type.as_str()], 5, "{data_type}: the count carried over from the earlier run");
+    }
+    for (entity, _) in ENTITIES {
+        assert_eq!(harness.tarball_hits(entity), 1, "{entity} must not be downloaded again");
+    }
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(run.state.read().await.extraction_progress.total(), 20, "/health reports every type's total after a resume");
+}
+
+/// The marker must count only what the broker confirmed. F14 (gm-musicbrainz-ingestion-h4j)
+/// fixes this.
+#[tokio::test]
+#[ignore = "F14 (gm-musicbrainz-ingestion-h4j): the marker does not count the messages the broker confirmed"]
+async fn test_marker_counts_only_confirmed_messages() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
+
+    harness.run(&publisher).await;
+
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.processing_phase.progress_by_file["release.jsonl.xz"].messages_published, 2);
+}
+
+/// A `file_complete` the broker does not confirm leaves the file pending and the version
+/// unannounced; the next run publishes and announces that file again.
+#[tokio::test]
+async fn test_unconfirmed_file_complete_leaves_the_file_pending() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { file_complete_fails_for: Some(DataType::Labels), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.ids(DataType::Labels), expected_ids("label", 2));
+    assert_eq!(publisher.file_complete_for(DataType::Labels), None);
+    assert!(publisher.extraction_completes().is_empty());
+    let marker = harness.marker().await.unwrap();
+    assert_file_status(&marker, "label", false);
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+    {
+        let state = run.state.read().await;
+        assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+        assert!(!state.completed_files.contains("label.jsonl.xz"));
+    }
+
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Labels), expected_ids("label", 2));
+    assert_eq!(publisher.ids(DataType::Artists), Vec::<String>::new());
+    assert_eq!(publisher.file_completes().len(), 1);
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+}
+
+/// An `extraction_complete` the broker does not confirm leaves the version unfinished, though
+/// every file is done; the next run re-sends nothing but the announcement, with true counts.
+#[tokio::test]
+async fn test_unconfirmed_extraction_complete_leaves_the_version_unfinished() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { extraction_complete_fails: true, ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.file_completes().len(), 4);
+    let marker = harness.marker().await.unwrap();
+    for (entity, _) in ENTITIES {
+        assert_file_status(&marker, entity, true);
+    }
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(run.state.read().await.extraction_status, ExtractionStatus::Failed);
+
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(publisher.published_count(), 0, "no record is re-sent");
+    assert!(publisher.file_completes().is_empty());
+    let extraction_completes = publisher.extraction_completes();
+    assert_eq!(extraction_completes.len(), 1);
+    for (_, data_type) in ENTITIES {
+        assert_eq!(extraction_completes[0].record_counts[data_type.as_str()], 2, "{data_type}");
+    }
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+}
+
+/// The service loop: a broker failure on the first run ends the loop with an error and /health
+/// at Failed.
+#[tokio::test]
+async fn test_publish_failure_on_the_first_run_fails_the_service() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(3), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Artists, 1)), ..Faults::default() });
+
+    let (result, status) = harness.run_loop(&publisher).await;
+
+    assert!(result.is_err());
+    assert_eq!(status, ExtractionStatus::Failed);
+    assert!(publisher.extraction_completes().is_empty());
 }

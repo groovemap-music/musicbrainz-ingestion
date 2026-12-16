@@ -762,67 +762,14 @@ async fn test_wait_for_trigger_only_fires_once() {
 
 // ── extraction_status field in ExtractorState ────────────────────────
 
+// The transitions themselves (Running during a run, Completed or Failed at its end, Waiting
+// while the loop parks, Failed kept through the wait) are asserted on the real pipeline in
+// src/musicbrainz/tests/pipeline_tests.rs.
+
 #[test]
 fn test_extractor_state_default_extraction_status() {
     let state = ExtractorState::default();
     assert_eq!(state.extraction_status, ExtractionStatus::Idle);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_to_running() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does at startup
-    {
-        let mut s = state.write().await;
-        s.extraction_progress = ExtractionProgress::default();
-        s.last_extraction_time.clear();
-        s.completed_files.clear();
-        s.active_connections.clear();
-        s.error_count = 0;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Running);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_completed_on_success() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does on success
-    {
-        let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-    {
-        let mut s = state.write().await;
-        let success = true;
-        s.extraction_status = if success { ExtractionStatus::Completed } else { ExtractionStatus::Failed };
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Completed);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_failed_on_error() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does on failure
-    {
-        let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-    {
-        let mut s = state.write().await;
-        let success = false;
-        s.extraction_status = if success { ExtractionStatus::Completed } else { ExtractionStatus::Failed };
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Failed);
 }
 
 #[test]
@@ -832,30 +779,4 @@ fn test_extraction_status_as_str_all_variants() {
     assert_eq!(ExtractionStatus::Completed.as_str(), "completed");
     assert_eq!(ExtractionStatus::Waiting.as_str(), "waiting");
     assert_eq!(ExtractionStatus::Failed.as_str(), "failed");
-}
-
-#[tokio::test]
-async fn test_completed_transitions_to_waiting_in_loop() {
-    // Simulates the run_*_loop transition block: Completed → Waiting, Failed stays Failed.
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Case 1: Completed transitions to Waiting
-    state.write().await.extraction_status = ExtractionStatus::Completed;
-    {
-        let mut s = state.write().await;
-        if s.extraction_status == ExtractionStatus::Completed {
-            s.extraction_status = ExtractionStatus::Waiting;
-        }
-    }
-    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Waiting);
-
-    // Case 2: Failed does NOT transition — failure signal is preserved through the sleep
-    state.write().await.extraction_status = ExtractionStatus::Failed;
-    {
-        let mut s = state.write().await;
-        if s.extraction_status == ExtractionStatus::Completed {
-            s.extraction_status = ExtractionStatus::Waiting;
-        }
-    }
-    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
 }
