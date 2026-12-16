@@ -1,6 +1,8 @@
 # Evaluation stack: a RabbitMQ broker with the four exchanges and one queue bound to all
 # of them, plus the published producer image. The producer publishes with `mandatory`, so
 # a run fails on its first message unless a queue is bound; the definitions file does that.
+# Ports are published on loopback only and the credentials are the documented defaults:
+# change them (and RABBITMQ_USERNAME/RABBITMQ_PASSWORD on the producer) before exposing this.
 # Nothing here consumes the queue, so messages accumulate. Run a real consumer, or purge it.
 services:
   rabbitmq:
@@ -12,7 +14,7 @@ services:
     volumes:
       - ./deploy/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
     ports:
-      - "15672:15672"
+      - "127.0.0.1:15672:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -29,7 +31,7 @@ services:
     volumes:
       - musicbrainz-data:/musicbrainz-data
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
 volumes:
   musicbrainz-data:
