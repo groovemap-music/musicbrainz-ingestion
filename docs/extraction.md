@@ -188,12 +188,15 @@ made durable as completed; a successful version publishes `extraction_complete` 
 after all four files succeed and its counts pass the [record-count
 floor](#record-count-floor).
 
-The process listens on `HEALTH_PORT` (default `8000`) and exposes:
+The process listens on `HEALTH_BIND` (default loopback; `0.0.0.0` in the image) and `HEALTH_PORT`
+(default `8000`). It answers no cross-origin (CORS) requests. It exposes:
 
 - `GET /health` for lifecycle status, per-entity progress, and skipped lines;
 - `GET /metrics` for the legacy JSON counters;
 - `GET /ready` for readiness;
-- `POST /trigger` with optional `{"force_reprocess": true}` to request a run.
+- `POST /trigger` with optional `{"force_reprocess": true}` to request a run. It needs
+  `Authorization: Bearer <TRIGGER_TOKEN>` (401 without it) and answers 503 while no
+  `TRIGGER_TOKEN` is set, because a forced reprocess republishes the whole dump to every consumer.
 
 RabbitMQ credentials, service addresses, mounted data roots, and container topology are
 deployment concerns. This repository does not require or coordinate another ingestion

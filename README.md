@@ -73,7 +73,8 @@ Then pull the released image and run it:
 
 ```bash
 docker pull "$MUSICBRAINZ_INGESTION_IMAGE"
-docker run --rm -p 8000:8000 \
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e TRIGGER_TOKEN=change-me \
   --add-host=host.docker.internal:host-gateway \
   -e RABBITMQ_HOST=host.docker.internal \
   -v musicbrainz-data:/musicbrainz-data \
@@ -92,7 +93,7 @@ them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`. To build the image yourself
 The service checks for a newer MusicBrainz dump when it starts and then every
 `PERIODIC_CHECK_DAYS` days. A later run that fails is retried after 5 minutes, then
 after longer waits up to 6 hours, until one succeeds (see [failed runs and
-retries](docs/extraction.md#failed-runs-and-retries)). Use `POST /trigger` to start a run on
+retries](docs/extraction.md#failed-runs-and-retries)). Use `POST /trigger` (with `Authorization: Bearer $TRIGGER_TOKEN`) to start a run on
 demand. To change the
 code, see [Development](#development).
 
@@ -112,6 +113,8 @@ numbers fall back to the default.
 | `MUSICBRAINZ_KEEP_VERSIONS` | `1` | Dump versions kept on disk once a version is fully processed (at least 1; the version just processed counts). Older version directories are deleted; see [Disk budget](docs/extraction.md#disk-budget). |
 | `FORCE_REPROCESS` | `false` | Reprocess the selected version (same as `--force-reprocess`). |
 | `HEALTH_PORT` | `8000` | Port of the HTTP control server. |
+| `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |
+| `TRIGGER_TOKEN` / `TRIGGER_TOKEN_FILE` | unset | Bearer token `POST /trigger` requires. Unset, `/trigger` answers 503 and starts nothing. |
 | `MAX_WORKERS` | CPU count | Worker threads. |
 | `BATCH_SIZE` | `100` | Records per AMQP batch. |
 | `QUEUE_SIZE` | `5000` | Internal queue size. |

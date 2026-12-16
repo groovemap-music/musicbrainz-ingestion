@@ -78,7 +78,9 @@ async fn main() -> Result<()> {
     let trigger = Arc::new(Mutex::new(None::<bool>));
 
     // Start health server
-    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone());
+    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
+        .with_bind(config.health_bind)
+        .with_trigger_token(config.trigger_token.clone());
     let health_handle = tokio::spawn(async move {
         if let Err(e) = health_server.run().await {
             error!("❌ Health server error: {}", e);
