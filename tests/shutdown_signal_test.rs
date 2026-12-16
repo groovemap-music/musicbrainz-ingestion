@@ -90,7 +90,74 @@ fn get_health(port: u16) -> Option<String> {
     Some(response)
 }
 
-/// Environment shared by every scenario: no broker, a private health port and data root.
+/// Just enough of an AMQP 0-9-1 broker for the extractor to connect, enable confirms and
+/// declare its exchanges, then sit idle. The extractor now contacts the broker BEFORE it
+/// downloads, so a scenario that needs to reach the download needs one that answers.
+fn spawn_fake_broker() -> u16 {
+    fn frame(stream: &mut TcpStream, channel: u16, class: u16, method: u16, args: &[u8]) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&class.to_be_bytes());
+        payload.extend_from_slice(&method.to_be_bytes());
+        payload.extend_from_slice(args);
+        let mut out = vec![1u8];
+        out.extend_from_slice(&channel.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.push(0xCE);
+        let _ = stream.write_all(&out);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut header = [0u8; 8];
+                if stream.read_exact(&mut header).is_err() {
+                    return;
+                }
+                // Connection.Start: version 0-9, empty properties, PLAIN, en_US.
+                let mut start = vec![0u8, 9, 0, 0, 0, 0];
+                start.extend_from_slice(&5u32.to_be_bytes());
+                start.extend_from_slice(b"PLAIN");
+                start.extend_from_slice(&5u32.to_be_bytes());
+                start.extend_from_slice(b"en_US");
+                frame(&mut stream, 0, 10, 10, &start);
+                loop {
+                    let mut head = [0u8; 7];
+                    if stream.read_exact(&mut head).is_err() {
+                        return;
+                    }
+                    let ftype = head[0];
+                    let channel = u16::from_be_bytes([head[1], head[2]]);
+                    let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]) as usize;
+                    let mut body = vec![0u8; size + 1];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    if ftype != 1 {
+                        continue; // heartbeats, content
+                    }
+                    let (class, method) = (u16::from_be_bytes([body[0], body[1]]), u16::from_be_bytes([body[2], body[3]]));
+                    match (class, method) {
+                        // Start-Ok -> Tune (no channel limit, 128 KiB frames, no heartbeat)
+                        (10, 11) => frame(&mut stream, 0, 10, 30, &[0, 0, 0, 2, 0, 0, 0, 0]),
+                        (10, 40) => frame(&mut stream, 0, 10, 41, &[0]),
+                        (10, 50) => frame(&mut stream, 0, 10, 51, &[]),
+                        (20, 10) => frame(&mut stream, channel, 20, 11, &[0, 0, 0, 0]),
+                        (20, 40) => frame(&mut stream, channel, 20, 41, &[]),
+                        (85, 10) => frame(&mut stream, channel, 85, 11, &[]),
+                        (40, 10) => frame(&mut stream, channel, 40, 11, &[]),
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Environment shared by every scenario: a closed broker port by default, a private health port and data root.
 fn base_env(root: &Path, health_port: u16, dump_url: String) -> Vec<(&'static str, String)> {
     vec![
         ("MUSICBRAINZ_ROOT", root.display().to_string()),
@@ -106,7 +173,7 @@ fn base_env(root: &Path, health_port: u16, dump_url: String) -> Vec<(&'static st
 fn assert_cooldown_ends_on(signal: &str) {
     let root = tempfile::TempDir::new().unwrap();
     let health_port = free_port();
-    // Nothing listens on the dump URL, so the first request fails and the run ends in error.
+    // Nothing listens on the broker port (or the dump URL), so the run ends in error at once.
     let env = base_env(root.path(), health_port, format!("http://127.0.0.1:{}/", free_port()));
     let mut binary = Binary::spawn(&env, root.path().join("binary.log"));
 
@@ -183,7 +250,9 @@ fn test_sigterm_mid_download_exits_cleanly_without_a_partial_file() {
     let dump_port = spawn_stalling_dump_server(tx);
     let root = tempfile::TempDir::new().unwrap();
     let health_port = free_port();
-    let env = base_env(root.path(), health_port, format!("http://127.0.0.1:{dump_port}/"));
+    let mut env = base_env(root.path(), health_port, format!("http://127.0.0.1:{dump_port}/"));
+    env.retain(|(k, _)| *k != "RABBITMQ_PORT");
+    env.push(("RABBITMQ_PORT", spawn_fake_broker().to_string()));
     let mut binary = Binary::spawn(&env, root.path().join("binary.log"));
 
     tarball_requested
