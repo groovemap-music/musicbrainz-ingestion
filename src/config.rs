@@ -1,11 +1,23 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 
 /// The default of `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`.
 pub const DEFAULT_MAX_RECORD_DROP_PERCENT: u64 = 10;
+
+/// How long the service waits before retrying a run that failed, by consecutive failure: minutes
+/// at first, which outlasts a broker restart or a confirm timeout, then hours, for a longer
+/// outage. Every failure after the last keeps the last delay.
+pub const DEFAULT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(3 * 60 * 60),
+    Duration::from_secs(6 * 60 * 60),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractorConfig {
@@ -34,6 +46,10 @@ pub struct ExtractorConfig {
     /// (`MUSICBRAINZ_ACCEPT_RECORD_COUNTS`). It names a version so that it cannot stay
     /// switched on for the next dump.
     pub accept_record_counts_for: Option<String>,
+    /// The waits before retrying a failed run, by consecutive failure (see
+    /// [`ExtractorConfig::retry_delay`]). Not read from the environment: it is
+    /// [`DEFAULT_RETRY_DELAYS`] except in tests.
+    pub retry_delays: Vec<Duration>,
 }
 
 impl Default for ExtractorConfig {
@@ -53,6 +69,7 @@ impl Default for ExtractorConfig {
             max_skipped_lines: 0,
             max_record_drop_percent: DEFAULT_MAX_RECORD_DROP_PERCENT,
             accept_record_counts_for: None,
+            retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         }
     }
 }
@@ -77,6 +94,21 @@ fn build_amqp_url(user: &str, password: &str, host: &str, port: &str) -> String 
 }
 
 impl ExtractorConfig {
+    /// The time between periodic checks for a new dump (`PERIODIC_CHECK_DAYS`).
+    pub fn periodic_check_interval(&self) -> Duration {
+        Duration::from_secs(self.periodic_check_days * 24 * 60 * 60)
+    }
+
+    /// How long to wait before retrying after `consecutive_failures` failed runs in a row (1 for
+    /// the first). The delay grows with each failure up to the last of `retry_delays`, and is
+    /// never longer than the periodic interval, so a failure never delays the next attempt
+    /// beyond the check that would have run anyway.
+    pub fn retry_delay(&self, consecutive_failures: u32) -> Duration {
+        let index = (consecutive_failures.max(1) as usize - 1).min(self.retry_delays.len().saturating_sub(1));
+        let delay = self.retry_delays.get(index).copied().unwrap_or_else(|| self.periodic_check_interval());
+        delay.min(self.periodic_check_interval())
+    }
+
     /// Load configuration from environment variables.
     pub fn from_env() -> Result<Self> {
         let user = read_secret("RABBITMQ_USERNAME", "groovemap")?;
@@ -135,6 +167,7 @@ impl ExtractorConfig {
             max_skipped_lines,
             max_record_drop_percent,
             accept_record_counts_for,
+            retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         })
     }
 }

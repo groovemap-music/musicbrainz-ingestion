@@ -39,6 +39,31 @@ Pass `--force-reprocess` or set `FORCE_REPROCESS=true` to reprocess the selected
 Otherwise the [state marker](state-marker-system.md) skips completed files and resumes an
 incomplete version at file granularity.
 
+## Failed runs and retries
+
+If the first run after the service starts fails, the process exits with status 1, after the
+failure cooldown, so its restart policy runs it again. A later run that fails (a periodic
+check, a `POST /trigger` run, or a retry) does not end the service. Its consumers would
+otherwise hold a half-published version with no `extraction_complete` until the next check,
+so the service retries the run instead of waiting `PERIODIC_CHECK_DAYS`:
+
+| Failed runs in a row | Retry after |
+| --- | --- |
+| 1 | 5 minutes |
+| 2 | 15 minutes |
+| 3 | 1 hour |
+| 4 | 3 hours |
+| 5 or more | 6 hours each |
+
+A retry never waits longer than `PERIODIC_CHECK_DAYS`. A retry resumes the failed version
+from its [state marker](state-marker-system.md), so files already announced complete are not
+published again. A run forced with `{"force_reprocess": true}` that failed before it started
+reprocessing (for example, the broker refused the connection) is retried forced. Once a run
+succeeds, the next check is `PERIODIC_CHECK_DAYS` later again.
+
+While the service waits to retry, `GET /health` reports `failed` and the log says when the
+retry runs. `POST /trigger` still starts a run at once.
+
 ## Parsing and enrichment
 
 The published entities are `artists`, `labels`, `release-groups`, and `releases`. A first

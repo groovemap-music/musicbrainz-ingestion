@@ -320,3 +320,38 @@ fn test_from_env_record_floor_reads_the_limit_and_the_accepted_version() {
         env::remove_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS");
     }
 }
+
+/// A failed run is retried after minutes, then hours: 5 min, 15 min, 1 h, 3 h, then every 6 h.
+#[test]
+fn test_retry_delay_backs_off_from_minutes_to_hours() {
+    let config = ExtractorConfig::default();
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let expected = [
+        (0, minutes(5)),
+        (1, minutes(5)),
+        (2, minutes(15)),
+        (3, minutes(60)),
+        (4, minutes(180)),
+        (5, minutes(360)),
+        (40, minutes(360)),
+    ];
+    for (failures, delay) in expected {
+        assert_eq!(config.retry_delay(failures), delay, "after {failures} failure(s)");
+    }
+}
+
+/// A retry never waits longer than the next periodic check would have.
+#[test]
+fn test_retry_delay_never_exceeds_the_periodic_interval() {
+    let config = ExtractorConfig {
+        periodic_check_days: 1,
+        retry_delays: vec![std::time::Duration::from_secs(3 * 24 * 60 * 60)],
+        ..ExtractorConfig::default()
+    };
+    assert_eq!(config.retry_delay(1), config.periodic_check_interval());
+    assert_eq!(config.periodic_check_interval(), std::time::Duration::from_secs(24 * 60 * 60));
+
+    // With no delays configured a failure falls back to the periodic interval.
+    let config = ExtractorConfig { retry_delays: Vec::new(), ..ExtractorConfig::default() };
+    assert_eq!(config.retry_delay(1), config.periodic_check_interval());
+}

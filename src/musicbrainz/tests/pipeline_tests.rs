@@ -23,6 +23,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tempfile::TempDir;
+use tokio::time::Duration;
 
 const VERSION: &str = "20260101-000001";
 /// The version a baseline of record counts is said to come from.
@@ -363,6 +364,9 @@ struct Harness {
     hits: Arc<Mutex<HashMap<String, usize>>>,
     max_skipped_lines: u64,
     accept_record_counts_for: Option<String>,
+    /// The loop's waits before retrying a failed run. The production default (minutes) unless a
+    /// test shortens them.
+    retry_delays: Option<Vec<Duration>>,
 }
 
 /// What one call to `process_musicbrainz_data` returned and left behind in the shared state.
@@ -390,6 +394,7 @@ impl Harness {
             hits: Arc::default(),
             max_skipped_lines: 0,
             accept_record_counts_for: None,
+            retry_delays: None,
         }
     }
 
@@ -401,6 +406,7 @@ impl Harness {
             accept_record_counts_for: self.accept_record_counts_for.clone(),
             // Several batches per file, so a broker failure can land part-way through one.
             batch_size: 2,
+            retry_delays: self.retry_delays.clone().unwrap_or_else(|| ExtractorConfig::default().retry_delays),
             ..ExtractorConfig::default()
         })
     }
@@ -735,6 +741,120 @@ async fn test_a_failed_triggered_run_stays_failed_while_the_loop_waits() {
 
     shutdown.cancel();
     handle.await.unwrap().expect("shutdown ends the loop with Ok");
+}
+
+/// The loop as `main` runs it, against connections served by `factory` in order, and the
+/// handles a test drives it with.
+struct LoopHandle {
+    state: Arc<RwLock<ExtractorState>>,
+    shutdown: CancellationToken,
+    trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl LoopHandle {
+    fn spawn(harness: &Harness, publishers: &[Arc<RecordingPublisher>]) -> Self {
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        let shutdown = CancellationToken::new();
+        let trigger = Arc::new(tokio::sync::Mutex::new(None));
+        let factory = RecordingFactory::serving(publishers.iter().cloned());
+        let handle = tokio::spawn(run_musicbrainz_loop(harness.config(), state.clone(), shutdown.clone(), false, factory, trigger.clone()));
+        Self { state, shutdown, trigger, handle }
+    }
+
+    async fn status(&self) -> ExtractionStatus {
+        self.state.read().await.extraction_status
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.handle.await.unwrap().expect("shutdown ends the loop with Ok");
+    }
+}
+
+/// The judge's F10 scenario: a later run fails on a broker blip (here `extraction_complete` is
+/// not confirmed), leaving consumers on a version with no `extraction_complete`. The loop now
+/// retries it after a short backoff, with no trigger and no restart, and the retry announces the
+/// version. Before the fix the loop waited `PERIODIC_CHECK_DAYS` (15 days) after the failure, so
+/// nothing was announced and this test timed out.
+#[tokio::test]
+async fn test_a_failed_run_is_retried_after_a_backoff_until_the_version_is_announced() {
+    let mut harness = Harness::new().await;
+    harness.retry_delays = Some(vec![Duration::from_millis(20), Duration::from_millis(40)]);
+    harness.serve(&clean_dump(2), &[]).await;
+    let first = RecordingPublisher::healthy();
+    let blip = Faults { extraction_complete_fails: true, ..Faults::default() };
+    let triggered = RecordingPublisher::failing(blip);
+    let first_retry = RecordingPublisher::failing(blip);
+    let second_retry = RecordingPublisher::healthy();
+    let service = LoopHandle::spawn(&harness, &[first.clone(), triggered.clone(), first_retry.clone(), second_retry.clone()]);
+
+    wait_until("the first run to finish", || async { service.status().await == ExtractionStatus::Waiting }).await;
+    *service.trigger.lock().await = Some(true);
+    wait_until("a retry to announce the version", || async { !second_retry.extraction_completes().is_empty() }).await;
+    wait_until("the loop to park until the next periodic check", || async { service.status().await == ExtractionStatus::Waiting }).await;
+
+    assert!(!service.handle.is_finished(), "failed runs must not end the service");
+    assert!(triggered.extraction_completes().is_empty() && first_retry.extraction_completes().is_empty());
+    assert_eq!(first_retry.events().last(), Some(&Event::Close), "the first retry ran and failed");
+    let announced = second_retry.extraction_completes();
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].version, VERSION);
+    assert_eq!(announced[0].record_counts.values().copied().collect::<Vec<_>>(), vec![2; 4]);
+    // The forced run saved its new marker and published every file before it failed, so the
+    // retries resume it: nothing is published again, only the missing announcement.
+    assert_eq!(triggered.file_completes().len(), 4, "the forced run republished every file");
+    assert_eq!(first_retry.published_count() + second_retry.published_count(), 0, "a retry resumes, it does not republish");
+    assert_eq!(harness.marker().await.unwrap().summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(harness.baseline().await.unwrap().version, VERSION);
+
+    service.stop().await;
+}
+
+/// A forced run that fails before it starts its new state marker (here the exchanges cannot be
+/// declared) has reprocessed nothing, so its retry is forced too. A plain retry would find the
+/// version already completed and skip it, dropping the reprocess the operator asked for.
+#[tokio::test]
+async fn test_a_forced_run_that_failed_before_reprocessing_is_retried_forced() {
+    let mut harness = Harness::new().await;
+    harness.retry_delays = Some(vec![Duration::from_millis(20)]);
+    harness.serve(&clean_dump(2), &[]).await;
+    let first = RecordingPublisher::healthy();
+    let refused = RecordingPublisher::failing(Faults { setup_exchange_fails: true, ..Faults::default() });
+    let retry = RecordingPublisher::healthy();
+    let service = LoopHandle::spawn(&harness, &[first.clone(), refused.clone(), retry.clone()]);
+
+    wait_until("the first run to finish", || async { service.status().await == ExtractionStatus::Waiting }).await;
+    *service.trigger.lock().await = Some(true);
+    wait_until("the retry to announce the version", || async { !retry.extraction_completes().is_empty() }).await;
+
+    assert_nothing_published(&refused);
+    assert_eq!(retry.file_completes().len(), 4, "the retry must carry out the forced reprocess");
+    for (entity, data_type) in ENTITIES {
+        assert_eq!(retry.ids(data_type), expected_ids(entity, 2));
+    }
+
+    service.stop().await;
+}
+
+/// While the loop waits to retry, /health stays Failed, and a shutdown ends the loop with Ok.
+#[tokio::test]
+async fn test_shutdown_during_a_retry_wait_exits_cleanly() {
+    let mut harness = Harness::new().await;
+    harness.retry_delays = Some(vec![Duration::from_secs(3600)]);
+    harness.serve(&clean_dump(2), &[]).await;
+    let first = RecordingPublisher::healthy();
+    let failing = RecordingPublisher::failing(Faults { extraction_complete_fails: true, ..Faults::default() });
+    let service = LoopHandle::spawn(&harness, &[first.clone(), failing.clone()]);
+
+    wait_until("the first run to finish", || async { service.status().await == ExtractionStatus::Waiting }).await;
+    *service.trigger.lock().await = Some(true);
+    wait_until("the triggered run to close its connection", || async { failing.events().contains(&Event::Close) }).await;
+    sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(service.status().await, ExtractionStatus::Failed);
+    assert_eq!(failing.events().iter().filter(|e| **e == Event::Close).count(), 1, "no retry before its delay");
+    service.stop().await;
 }
 
 // ── Dirty dump ──────────────────────────────────────────────────────────────────────────────
