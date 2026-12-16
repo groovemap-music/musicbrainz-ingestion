@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 
+/// The default of `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`.
+pub const DEFAULT_MAX_RECORD_DROP_PERCENT: u64 = 10;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractorConfig {
     pub amqp_connection: String,
@@ -22,6 +25,15 @@ pub struct ExtractorConfig {
     /// marked done, and no `extraction_complete`, so a downstream purge never treats the lost
     /// records as deleted. The default, 0, fails a file on its first bad line.
     pub max_skipped_lines: u64,
+    /// How far, in percent, an entity type's record count may fall below the count of the last
+    /// completed version and still be announced (`MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`, default
+    /// 10, at most 100). A larger drop refuses `file_complete` and `extraction_complete`, as an
+    /// empty type always does, because a consumer purges the rows a completed version lacks.
+    pub max_record_drop_percent: u64,
+    /// The one dump version whose low record counts the operator accepts
+    /// (`MUSICBRAINZ_ACCEPT_RECORD_COUNTS`). It names a version so that it cannot stay
+    /// switched on for the next dump.
+    pub accept_record_counts_for: Option<String>,
 }
 
 impl Default for ExtractorConfig {
@@ -39,6 +51,8 @@ impl Default for ExtractorConfig {
             musicbrainz_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
             musicbrainz_dump_url: "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string(),
             max_skipped_lines: 0,
+            max_record_drop_percent: DEFAULT_MAX_RECORD_DROP_PERCENT,
+            accept_record_counts_for: None,
         }
     }
 }
@@ -92,6 +106,14 @@ impl ExtractorConfig {
         // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
         let max_skipped_lines = std::env::var("MUSICBRAINZ_MAX_SKIPPED_LINES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
 
+        // An unparsable value falls back to the default rather than to "no limit".
+        let max_record_drop_percent = std::env::var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MAX_RECORD_DROP_PERCENT)
+            .min(100);
+        let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
         let progress_log_interval =
@@ -111,6 +133,8 @@ impl ExtractorConfig {
             musicbrainz_exchange_prefix,
             musicbrainz_dump_url,
             max_skipped_lines,
+            max_record_drop_percent,
+            accept_record_counts_for,
         })
     }
 }

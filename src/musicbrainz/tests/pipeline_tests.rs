@@ -25,6 +25,8 @@ use std::sync::Mutex;
 use tempfile::TempDir;
 
 const VERSION: &str = "20260101-000001";
+/// The version a baseline of record counts is said to come from.
+const PREVIOUS_VERSION: &str = "20251201-000001";
 
 /// Every entity, by its upstream tarball name, in the order the downloader fetches them.
 const ENTITIES: [(&str, DataType); 4] = [
@@ -360,6 +362,7 @@ struct Harness {
     /// Requests served, by path, over the whole life of the harness.
     hits: Arc<Mutex<HashMap<String, usize>>>,
     max_skipped_lines: u64,
+    accept_record_counts_for: Option<String>,
 }
 
 /// What one call to `process_musicbrainz_data` returned and left behind in the shared state.
@@ -386,6 +389,7 @@ impl Harness {
             mocks: Vec::new(),
             hits: Arc::default(),
             max_skipped_lines: 0,
+            accept_record_counts_for: None,
         }
     }
 
@@ -394,6 +398,7 @@ impl Harness {
             musicbrainz_root: self.root.path().to_path_buf(),
             musicbrainz_dump_url: format!("{}/", self.server.url()),
             max_skipped_lines: self.max_skipped_lines,
+            accept_record_counts_for: self.accept_record_counts_for.clone(),
             // Several batches per file, so a broker failure can land part-way through one.
             batch_size: 2,
             ..ExtractorConfig::default()
@@ -460,6 +465,22 @@ impl Harness {
         for (entity, lines) in dump {
             std::fs::write(self.version_dir().join(dump_file_name(entity)), xz(jsonl(lines).as_bytes())).unwrap();
         }
+    }
+
+    async fn baseline(&self) -> Option<CompletedCounts> {
+        CompletedCounts::load(self.root.path()).await.unwrap()
+    }
+
+    /// Record `counts` as what an earlier version, `PREVIOUS_VERSION`, announced.
+    async fn set_baseline(&self, counts: &[(DataType, u64)]) {
+        CompletedCounts {
+            version: PREVIOUS_VERSION.to_string(),
+            completed_at: chrono::Utc::now(),
+            record_counts: counts.iter().map(|(t, n)| (t.as_str().to_string(), *n)).collect(),
+        }
+        .save(self.root.path())
+        .await
+        .unwrap();
     }
 
     async fn marker(&self) -> Option<StateMarker> {
@@ -974,12 +995,12 @@ async fn test_an_index_with_no_dump_versions_fails_without_publishing() {
     assert_eq!(status, ExtractionStatus::Failed);
 }
 
-/// An entity file with no records must not be announced as a complete extraction of zero
-/// records: a consumer answers `extraction_complete` by purging rows it did not just receive, so
-/// that would empty its table. F9 (gm-musicbrainz-ingestion-95b) fixes this; it is the only
-/// empty-dump behaviour this harness found still wrong.
+/// The judge's F9 scenario: a checksum-valid `label.tar.xz` whose `mbdump/label` is empty. An
+/// entity file with no records must not be announced as a complete extraction of zero records:
+/// a consumer answers `extraction_complete` by purging rows it did not just receive, so that
+/// would empty its labels table. Before the fix the run returned Ok(true) and published
+/// `file_complete` for labels with total_processed=0, then `extraction_complete`.
 #[tokio::test]
-#[ignore = "F9 (gm-musicbrainz-ingestion-95b): an empty entity file is still announced complete"]
 async fn test_an_empty_entity_file_is_not_announced_complete() {
     let mut harness = Harness::new().await;
     harness.serve(&with_lines(clean_dump(2), "label", Vec::new()), &[]).await;
@@ -989,10 +1010,144 @@ async fn test_an_empty_entity_file_is_not_announced_complete() {
 
     assert!(!run.succeeded());
     assert_eq!(publisher.file_complete_for(DataType::Labels), None);
+    assert_eq!(publisher.file_completes().len(), 3, "the other files still complete");
     assert!(publisher.extraction_completes().is_empty());
+    assert_eq!(publisher.events().last(), Some(&Event::Close));
     let marker = harness.marker().await.unwrap();
     assert_file_status(&marker, "label", false);
     assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert!(
+        marker
+            .processing_phase
+            .errors
+            .iter()
+            .any(|e| e.contains("label.jsonl.xz: 0 labels records") && e.contains(&format!("MUSICBRAINZ_ACCEPT_RECORD_COUNTS={VERSION}"))),
+        "the reason and the override must be recorded: {:?}",
+        marker.processing_phase.errors
+    );
+    let state = run.state.read().await;
+    assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+    assert_eq!(state.completed_files, completed_files(&["artist", "release-group", "release"]));
+    assert!(harness.baseline().await.is_none(), "an unannounced version is not a baseline");
+}
+
+/// The service loop: an empty entity file on the first run fails the service, so `main` exits
+/// non-zero instead of parking as if the version were done.
+#[tokio::test]
+async fn test_an_empty_entity_file_fails_the_service() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "label", Vec::new()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let (result, status) = harness.run_loop(&publisher).await;
+
+    assert!(result.is_err());
+    assert_eq!(status, ExtractionStatus::Failed);
+    assert!(publisher.extraction_completes().is_empty());
+}
+
+// ── Record floor ────────────────────────────────────────────────────────────────────────────
+
+/// An announced version becomes the baseline the next one is held to: its counts are kept in
+/// `MUSICBRAINZ_ROOT`.
+#[tokio::test]
+async fn test_an_announced_version_is_kept_as_the_record_count_baseline() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(3), "label", (1..=5).map(|n| record_line("label", n)).collect()), &[]).await;
+
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+
+    let baseline = harness.baseline().await.expect("the announced counts are kept");
+    assert_eq!(baseline.version, VERSION);
+    assert_eq!(
+        baseline.record_counts,
+        HashMap::from([("artists".to_string(), 3), ("labels".to_string(), 5), ("release-groups".to_string(), 3), ("releases".to_string(), 3),])
+    );
+}
+
+/// A type whose count falls far below the last completed version's is not announced, nor is the
+/// version, and the baseline is left as it was. The other types, within the floor, complete.
+#[tokio::test]
+async fn test_a_count_far_below_the_last_version_is_not_announced() {
+    let mut harness = Harness::new().await;
+    harness
+        .set_baseline(&[(DataType::Artists, 2), (DataType::Labels, 10), (DataType::ReleaseGroups, 2), (DataType::Releases, 2)])
+        .await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.file_complete_for(DataType::Labels), None);
+    assert_eq!(publisher.file_completes().len(), 3);
+    assert!(publisher.extraction_completes().is_empty());
+    let marker = harness.marker().await.unwrap();
+    assert_file_status(&marker, "label", false);
+    assert!(
+        marker.processing_phase.errors.iter().any(|e| e.contains("label.jsonl.xz: 2 labels records, 80.0% fewer than the 10")
+            && e.contains(PREVIOUS_VERSION)
+            && e.contains("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT=10")),
+        "{:?}",
+        marker.processing_phase.errors
+    );
+    assert_eq!(harness.baseline().await.unwrap().version, PREVIOUS_VERSION);
+}
+
+/// `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` naming the version announces it despite the drop, and its
+/// counts become the new baseline. Naming another version accepts nothing.
+#[tokio::test]
+async fn test_accepting_the_record_counts_of_the_version_announces_it() {
+    let mut harness = Harness::new().await;
+    harness
+        .set_baseline(&[(DataType::Artists, 2), (DataType::Labels, 10), (DataType::ReleaseGroups, 2), (DataType::Releases, 2)])
+        .await;
+    harness.serve(&clean_dump(2), &[]).await;
+
+    harness.accept_record_counts_for = Some(PREVIOUS_VERSION.to_string());
+    let publisher = RecordingPublisher::healthy();
+    assert!(!harness.run(&publisher).await.succeeded(), "an override for another version accepts nothing");
+    assert!(publisher.extraction_completes().is_empty());
+
+    harness.accept_record_counts_for = Some(VERSION.to_string());
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(
+        publisher.file_completes(),
+        vec![FileComplete { data_type: DataType::Labels, file: "label.jsonl.xz".to_string(), total_processed: 2, skipped_lines: 0 }]
+    );
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_eq!(publisher.extraction_completes()[0].record_counts["labels"], 2);
+    let baseline = harness.baseline().await.unwrap();
+    assert_eq!(baseline.version, VERSION);
+    assert_eq!(baseline.record_counts["labels"], 2);
+}
+
+/// The version is held to the floor again before `extraction_complete`, so a type completed in
+/// an earlier session with no records (accepted then, or by a build that had no floor) still
+/// stops the announcement.
+#[tokio::test]
+async fn test_a_resumed_version_with_an_empty_completed_type_is_not_announced() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "label", Vec::new()), &[]).await;
+    harness.accept_record_counts_for = Some(VERSION.to_string());
+    let publisher = RecordingPublisher::failing(Faults { extraction_complete_fails: true, ..Faults::default() });
+    assert!(!harness.run(&publisher).await.succeeded());
+    assert_file_status(&harness.marker().await.unwrap(), "label", true);
+
+    harness.accept_record_counts_for = None;
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.published_count(), 0, "the completed files are not re-sent");
+    assert!(publisher.extraction_completes().is_empty());
+    let marker = harness.marker().await.unwrap();
+    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert!(marker.processing_phase.errors.iter().any(|e| e.starts_with("labels: 0 labels records")), "{:?}", marker.processing_phase.errors);
+    assert_eq!(run.state.read().await.extraction_status, ExtractionStatus::Failed);
 }
 
 // ── Broker failures ─────────────────────────────────────────────────────────────────────────

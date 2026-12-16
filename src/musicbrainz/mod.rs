@@ -7,6 +7,7 @@ pub mod downloader;
 pub mod identifiers;
 pub mod jsonl_parser;
 pub mod media;
+pub mod record_floor;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 
+use self::record_floor::{CompletedCounts, CountVerdict, RecordFloor};
 use crate::config::ExtractorConfig;
 use crate::message_queue::MessagePublisher;
 use crate::runtime::{
@@ -241,6 +243,10 @@ async fn run_with_connection(
         }
     }
 
+    // The record floor (see `record_floor`): every type's count is held to it before its
+    // `file_complete`, and the whole version's before `extraction_complete`.
+    let floor = RecordFloor::new(config, &version, CompletedCounts::load(&config.musicbrainz_root).await?);
+
     // Start processing phase — wrap in Arc<Mutex> for shared access across loop iterations
     let file_count = dump_files.len();
     if state_marker.processing_phase.status == PhaseStatus::Pending {
@@ -445,6 +451,25 @@ async fn run_with_connection(
             s.skipped_lines.add(*data_type, skipped_lines);
         }
 
+        // A file that read cleanly but holds no records, or far fewer than the last completed
+        // version, is not announced: a downstream purge would delete every record it lacks.
+        let floor_error = if file_success {
+            match floor.check(file_name, *data_type, total_count) {
+                CountVerdict::Pass => None,
+                CountVerdict::Accepted(reason) => {
+                    warn!("⚠️ Announcing MusicBrainz {} below the record floor — {}", data_type, reason);
+                    None
+                }
+                CountVerdict::Refused(reason) => {
+                    error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+                    file_success = false;
+                    Some(reason)
+                }
+            }
+        } else {
+            None
+        };
+
         if !file_success {
             success = false;
         }
@@ -467,9 +492,7 @@ async fn run_with_connection(
         {
             let mut sm = state_marker.lock().await;
             sm.record_skipped_lines(file_name, skipped_lines, &parse_summary.first_skipped_lines);
-            if let Some(reason) = skip_limit_error {
-                sm.processing_phase.errors.push(reason);
-            }
+            sm.processing_phase.errors.extend(skip_limit_error.into_iter().chain(floor_error));
             if file_success {
                 sm.complete_file_processing(file_name, total_count);
             }
@@ -500,11 +523,39 @@ async fn run_with_connection(
         }
     }
 
+    // Hold the whole version to the floor once more before announcing it. extraction_complete
+    // goes to every MusicBrainz exchange, so a type with no count at all (no dump file) is as
+    // empty as one with 0 records, and a type completed in an earlier session, by a build
+    // that had no floor, is checked here too.
+    if success {
+        let mut sm = state_marker.lock().await;
+        for data_type in DataType::musicbrainz() {
+            let count = record_counts.get(data_type.as_str()).copied().unwrap_or(0);
+            match floor.check(data_type.as_str(), data_type, count) {
+                CountVerdict::Pass => {}
+                CountVerdict::Accepted(reason) => warn!("⚠️ Announcing MusicBrainz version {} below the record floor — {}", version, reason),
+                CountVerdict::Refused(reason) => {
+                    error!("❌ Refusing extraction_complete for MusicBrainz version {} — {}", version, reason);
+                    sm.processing_phase.errors.push(reason);
+                    success = false;
+                }
+            }
+        }
+    }
+
     // Send extraction_complete to MusicBrainz exchanges only (no masters) — only if all succeeded
     if success {
         let mb_types = DataType::musicbrainz();
+        let announced = CompletedCounts { version: version.clone(), completed_at: chrono::Utc::now(), record_counts: record_counts.clone() };
         if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, skipped_line_counts, &mb_types).await {
             error!("❌ Failed to send extraction_complete: {}", e);
+            success = false;
+        } else if let Err(e) = announced.save(&config.musicbrainz_root).await {
+            // The next version is held to these counts. Leave this one unfinished so the next
+            // run announces it again and retries the save, instead of comparing the next
+            // version with an older baseline.
+            error!("❌ Failed to save the record counts of MusicBrainz version {}: {:#}", version, e);
+            state_marker.lock().await.processing_phase.errors.push(format!("saving the announced record counts failed: {e:#}"));
             success = false;
         }
     } else {
