@@ -39,14 +39,23 @@ class QuickstartContractTest(unittest.TestCase):
     def test_compose_uses_the_definitions_and_the_published_image(self) -> None:
         compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
         self.assertIn("deploy/rabbitmq-definitions.json", compose)
-        self.assertIn("ghcr.io/groovemap-music/musicbrainz-ingestion", compose)
+        images = re.findall(r"^\s*image:\s*(.+)$", compose, re.MULTILINE)
+        self.assertEqual(len(images), 2)
+        for image in images:
+            self.assertNotIn(":latest", image)
+            if "MUSICBRAINZ_INGESTION_IMAGE" in image:
+                self.assertIn("${MUSICBRAINZ_INGESTION_IMAGE:?", image, "ingestion image must be required, with no default")
+            else:
+                self.assertRegex(image, r"@sha256:[0-9a-f]{64}\s*$", "broker image must be digest-pinned")
+        self.assertNotIn(":-", "".join(i for i in images if "MUSICBRAINZ" in i))
 
     def test_readme_quick_start_binds_queue_and_states_cost(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         quick = readme[readme.index("## Quick start") : readme.index("## Configuration")]
         for exchange_suffix in ("artists", "labels", "release-groups", "releases"):
             self.assertIn(exchange_suffix, quick)
-        for needle in ("rabbitmqadmin declare binding", "mandatory", "docker pull ghcr.io/groovemap-music/musicbrainz-ingestion", "compose.yaml", "hours", "disk"):
+        self.assertNotIn(":latest", readme)
+        for needle in ("rabbitmqadmin declare binding", "mandatory", "docker pull \"$MUSICBRAINZ_INGESTION_IMAGE\"", "imagetools inspect", "@sha256:<digest>", "compose.yaml", "hours", "disk"):
             self.assertIn(needle, quick, f"Quick start omits {needle!r}")
 
 

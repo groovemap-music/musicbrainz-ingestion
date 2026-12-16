@@ -32,8 +32,19 @@ under `MUSICBRAINZ_ROOT`, a long download, and hours of parsing and publishing r
 minutes. Check the sizes in the dump index (`MUSICBRAINZ_DUMP_URL`) before you start; these
 figures are guidance, not measurements. Progress is checkpointed, so a stopped run resumes.
 
+**Pick a release image.** Images are published per release and pinned by digest; there is no
+`latest` tag. The reference has the shape
+`ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>`. Find the newest
+version under this repository's GitHub Releases (or its package page), then resolve its digest:
+
+```bash
+docker buildx imagetools inspect ghcr.io/groovemap-music/musicbrainz-ingestion:<version>
+export MUSICBRAINZ_INGESTION_IMAGE=ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>
+```
+
 **Easiest start: Compose.** [`compose.yaml`](compose.yaml) starts a broker with the four
-exchanges and one bound queue, plus the released image:
+exchanges and one bound queue, plus that image (it refuses to start until
+`MUSICBRAINZ_INGESTION_IMAGE` is set):
 
 ```bash
 docker compose up
@@ -61,12 +72,12 @@ done
 Then pull the released image and run it:
 
 ```bash
-docker pull ghcr.io/groovemap-music/musicbrainz-ingestion:latest
+docker pull "$MUSICBRAINZ_INGESTION_IMAGE"
 docker run --rm -p 8000:8000 \
   --add-host=host.docker.internal:host-gateway \
   -e RABBITMQ_HOST=host.docker.internal \
   -v musicbrainz-data:/musicbrainz-data \
-  ghcr.io/groovemap-music/musicbrainz-ingestion:latest
+  "$MUSICBRAINZ_INGESTION_IMAGE"
 curl http://localhost:8000/health
 ```
 
