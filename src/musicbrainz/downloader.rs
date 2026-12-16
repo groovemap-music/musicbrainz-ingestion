@@ -196,19 +196,67 @@ fn entity_is_complete(version_dir: &Path, entity: &str) -> bool {
         || version_dir.join(format!("{entity}.jsonl.xz")).exists() // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 }
 
+/// One `{entity}.jsonl.xz` this download wrote to disk, identified by the SHA-256 of the bytes
+/// it wrote.
+///
+/// The upstream tarball's checksum proves the download was good; this one proves the local
+/// file still is. The pipeline stores it in the state marker and checks every file against it
+/// before reading it, so a file damaged on disk after the download is caught and downloaded
+/// again instead of being trusted forever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDumpFile {
+    /// The file's name in the version directory, the key the state marker uses.
+    pub file_name: String,
+    /// The size of the file on disk.
+    pub bytes: u64,
+    /// Lower-case hex SHA-256 of the file on disk.
+    pub sha256: String,
+}
+
 /// Result of a MusicBrainz download attempt
 #[derive(Debug)]
 pub enum MbDownloadResult {
+    /// Every entity file was already on disk; nothing was fetched.
     AlreadyCurrent(String),
-    Downloaded(String),
+    /// At least one entity was fetched. The files written by this download are listed, each
+    /// with the checksum of the bytes written.
+    Downloaded(String, Vec<VerifiedDumpFile>),
 }
 
 impl MbDownloadResult {
     pub fn version(&self) -> &str {
         match self {
-            MbDownloadResult::AlreadyCurrent(v) | MbDownloadResult::Downloaded(v) => v,
+            MbDownloadResult::AlreadyCurrent(v) | MbDownloadResult::Downloaded(v, _) => v,
         }
     }
+
+    /// The files this download wrote. Empty when the version was already on disk.
+    pub fn fetched(&self) -> &[VerifiedDumpFile] {
+        match self {
+            MbDownloadResult::AlreadyCurrent(_) => &[],
+            MbDownloadResult::Downloaded(_, files) => files,
+        }
+    }
+}
+
+/// The SHA-256 and size of the file at `path`, read in full.
+///
+/// **Blocking:** run it on a blocking thread. A dump file can be tens of gigabytes, so the read
+/// gives up with [`DownloadInterrupted`] as soon as `shutdown` is cancelled.
+pub fn sha256_file(path: &Path, shutdown: &CancellationToken) -> Result<(String, u64)> {
+    // `path` is a dump file under the operator-configured root, found by discover_mb_dump_files.
+    let file = std::fs::File::open(path).with_context(|| format!("Failed to open {path:?} to verify its checksum"))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+    let mut reader = HashingReader::new(file);
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        if shutdown.is_cancelled() {
+            return Err(DownloadInterrupted.into());
+        }
+        if reader.read(&mut buf).with_context(|| format!("Failed to read {path:?} to verify its checksum"))? == 0 {
+            break;
+        }
+    }
+    Ok(reader.finalize())
 }
 
 /// The download stopped because shutdown was requested. Any partial output was removed, so the
@@ -282,11 +330,20 @@ impl MbDownloader {
         let version = &versions[0];
         info!("📋 Latest MusicBrainz dump version: {}", version);
 
+        self.download_version(version).await
+    }
+
+    /// Download every entity file of `version` that is not on disk yet.
+    ///
+    /// The pipeline calls this directly to replace a local file it found damaged and deleted:
+    /// the version is already known, and asking the index again could switch to a newer one
+    /// half-way through processing this one.
+    pub async fn download_version(&self, version: &str) -> Result<MbDownloadResult> {
         // Step 2: Check if already downloaded
         let version_dir = self.output_directory.join(version); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         if self.is_version_complete(&version_dir) {
             info!("✅ MusicBrainz dump {} already downloaded", version);
-            return Ok(MbDownloadResult::AlreadyCurrent(version.clone()));
+            return Ok(MbDownloadResult::AlreadyCurrent(version.to_string()));
         }
 
         // Step 3: Download SHA256SUMS
@@ -306,6 +363,7 @@ impl MbDownloader {
         // The .tar.xz bytes flow directly from the network through the xz decoder,
         // tar extractor, and xz encoder, landing on disk only as {entity}.jsonl.xz.
         // SHA256 is computed on the raw compressed bytes as they flow past.
+        let mut fetched = Vec::new();
         for entity in MB_ENTITIES {
             let out_path = version_dir.join(format!("{}.jsonl.xz", entity)); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
@@ -338,16 +396,18 @@ impl MbDownloader {
             let extract_span = crate::telemetry::extract_span(entity_attribute(entity));
             let download_span = extract_span.in_scope(crate::telemetry::download_span);
 
-            self.stream_download_verify_extract(&download_url, entity, expected_hash, &out_path)
+            let written = self
+                .stream_download_verify_extract(&download_url, entity, expected_hash, &out_path)
                 .instrument(download_span)
                 .instrument(extract_span)
                 .await?;
+            fetched.push(written);
 
             info!("✅ Successfully streamed MusicBrainz {} dump to jsonl.xz", entity);
         }
 
         info!("✅ MusicBrainz dump {} download complete", version);
-        Ok(MbDownloadResult::Downloaded(version.clone()))
+        Ok(MbDownloadResult::Downloaded(version.to_string(), fetched))
     }
 
     /// Check whether a version directory contains all expected entity JSONL files.
@@ -372,7 +432,9 @@ impl MbDownloader {
     /// the caller drains the remainder of the stream post-extraction to ensure every byte is
     /// hashed. On any failure (network, checksum, extraction) the partial output file is removed
     /// and the attempt is retried up to [`MB_MAX_DOWNLOAD_RETRIES`] times with exponential backoff.
-    async fn stream_download_verify_extract(&self, url: &str, entity: &str, expected_sha256: &str, out_path: &Path) -> Result<()> {
+    ///
+    /// Returns the written file with the SHA-256 of its own bytes, hashed as they were written.
+    async fn stream_download_verify_extract(&self, url: &str, entity: &str, expected_sha256: &str, out_path: &Path) -> Result<VerifiedDumpFile> {
         use futures::StreamExt;
         use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -444,10 +506,10 @@ impl MbDownloader {
             let out_path_owned = tmp_path.to_path_buf();
             let attempt_start = std::time::Instant::now();
 
-            let extract_result = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+            let extract_result = tokio::task::spawn_blocking(move || -> Result<(u64, u64, String)> {
                 // Core extraction — reads bytes from the network through xz → tar → xz encoder.
                 // Returns the recovered reader so we can drain remaining bytes through the hasher.
-                let mut recovered = extract_entity_from_reader(hashing_reader, &entity_owned, &out_path_owned)?;
+                let (mut recovered, written_sha256) = extract_entity_from_reader(hashing_reader, &entity_owned, &out_path_owned)?;
 
                 // The tar iterator may stop as soon as the target entry is written, leaving some
                 // compressed bytes unread. Drain them so SHA256 sees every byte before finalize().
@@ -466,13 +528,13 @@ impl MbDownloader {
                     return Err(anyhow::anyhow!("SHA256 mismatch for {}: expected {}, got {}", entity_owned, expected_hash_owned, actual_hash));
                 }
                 let compressed_out = std::fs::metadata(&out_path_owned).map(|m| m.len()).unwrap_or(0);
-                Ok((total_bytes, compressed_out))
+                Ok((total_bytes, compressed_out, written_sha256))
             })
             .await
             .context("Streaming extraction task panicked")?;
 
             match extract_result {
-                Ok((total_bytes, compressed_out)) => {
+                Ok((total_bytes, compressed_out, written_sha256)) => {
                     // SHA256 verified inside the blocking task — now atomically publish the
                     // fully-written, checksum-verified file at its final path.
                     if let Err(e) = fs::rename(&tmp_path, out_path).await {
@@ -502,7 +564,8 @@ impl MbDownloader {
                         elapsed,
                         speed
                     );
-                    return Ok(());
+                    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    return Ok(VerifiedDumpFile { file_name, bytes: compressed_out, sha256: written_sha256 });
                 }
                 Err(_) if self.shutdown.is_cancelled() => {
                     // The stream was cut by the shutdown token (or failed while stopping): no
@@ -556,6 +619,36 @@ impl<R: Read> Read for HashingReader<R> {
             self.bytes += n as u64;
         }
         Ok(n)
+    }
+}
+
+/// `Write` adapter that hashes every byte written through it with SHA-256.
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, hasher: Sha256::new() }
+    }
+
+    /// The inner writer and the lower-case hex SHA-256 of everything written.
+    fn finalize(self) -> (W, String) {
+        (self.inner, hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Hash only what the inner writer accepted, so a short write is not hashed twice.
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -640,7 +733,7 @@ pub fn extract_entity_from_tarball(tar_path: &Path, entity: &str, out_path: &Pat
     let file = std::fs::File::open(tar_path) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         .with_context(|| format!("Failed to open tarball: {:?}", tar_path))?;
     let tmp_path = tmp_download_path(out_path);
-    extract_entity_from_reader(file, entity, &tmp_path).map(|_| ())?;
+    extract_entity_from_reader(file, entity, &tmp_path)?;
     std::fs::rename(&tmp_path, out_path).with_context(|| format!("Failed to rename {:?} -> {:?}", tmp_path, out_path))?;
     sync_parent_dir(out_path);
     Ok(())
@@ -669,7 +762,7 @@ pub(crate) fn resolve_xz_threads(env_value: Option<&str>, cores: u32) -> u32 {
 
 /// Multi-threaded xz encoder writing one standard multi-block `.xz` stream, readable by the
 /// ordinary single-stream `XzDecoder` the parser uses.
-fn new_mt_encoder(out: std::fs::File, threads: u32) -> Result<xz2::write::XzEncoder<std::fs::File>> {
+fn new_mt_encoder<W: Write>(out: W, threads: u32) -> Result<xz2::write::XzEncoder<W>> {
     let stream = xz2::stream::MtStreamBuilder::new()
         .threads(threads)
         .preset(XZ_PRESET)
@@ -688,13 +781,17 @@ fn new_mt_encoder(out: std::fs::File, threads: u32) -> Result<xz2::write::XzEnco
 /// when SHA256 is being computed on the way in, because the tar iterator typically stops
 /// as soon as the target entry is written.
 ///
+/// The bytes written are hashed on their way to disk, and their SHA-256 is returned with the
+/// reader: it is the checksum later runs verify the local file against, and computing it here
+/// spares a second read of a multi-gigabyte file.
+///
 /// On failure, the partial output file is removed so a retry can start from a clean slate.
-fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path) -> Result<R> {
+fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path) -> Result<(R, String)> {
     let xz = xz2::read::XzDecoder::new(reader);
     let mut archive = tar::Archive::new(xz);
     let target_suffix = format!("mbdump/{}", entity);
 
-    let mut found_total_bytes: Option<u64> = None;
+    let mut found: Option<String> = None;
 
     for entry_result in archive.entries().context("Failed to read tar entries")? {
         let mut entry = entry_result.context("Failed to read tar entry")?;
@@ -709,7 +806,7 @@ fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path)
 
         let out_file = std::fs::File::create(out_path) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
-        let mut encoder = new_mt_encoder(out_file, xz_threads())?;
+        let mut encoder = new_mt_encoder(HashingWriter::new(out_file), xz_threads())?;
 
         // Stream with progress logging — xz decompression of large files can take 30+ minutes.
         let mut buf = [0u8; 256 * 1024]; // 256 KB buffer
@@ -717,7 +814,7 @@ fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path)
         let extract_start = std::time::Instant::now();
         let mut last_progress_log = extract_start;
 
-        let extract_result = (|| -> Result<()> {
+        let extract_result = (|| -> Result<String> {
             loop {
                 let n = entry.read(&mut buf).with_context(|| format!("Failed to read {} from tarball", entity))?;
                 if n == 0 {
@@ -740,14 +837,18 @@ fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path)
             // `{entity}.jsonl.xz` at the final path — which `is_version_complete` trusts
             // forever, wedging extraction until an operator deletes the file by hand.
             let finished = encoder.finish().context("Failed to finalize XZ compression")?;
-            finished.sync_all().with_context(|| format!("Failed to fsync {:?}", out_path))?;
-            Ok(())
+            let (file, written_sha256) = finished.finalize();
+            file.sync_all().with_context(|| format!("Failed to fsync {:?}", out_path))?;
+            Ok(written_sha256)
         })();
 
-        if let Err(e) = extract_result {
-            let _ = std::fs::remove_file(out_path);
-            return Err(e);
-        }
+        let written_sha256 = match extract_result {
+            Ok(sha256) => sha256,
+            Err(e) => {
+                let _ = std::fs::remove_file(out_path);
+                return Err(e);
+            }
+        };
 
         let compressed_size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
         info!(
@@ -756,17 +857,17 @@ fn extract_entity_from_reader<R: Read>(reader: R, entity: &str, out_path: &Path)
             total_read as f64 / 1_048_576.0,
             compressed_size as f64 / 1_048_576.0,
         );
-        found_total_bytes = Some(total_read);
+        found = Some(written_sha256);
         break;
     }
 
-    if found_total_bytes.is_none() {
+    let Some(written_sha256) = found else {
         let _ = std::fs::remove_file(out_path);
         return Err(anyhow::anyhow!("Entry '{}' not found in archive", target_suffix));
-    }
+    };
 
     // Recover the underlying reader so the caller can continue consuming it (drain for hashing).
-    Ok(archive.into_inner().into_inner())
+    Ok((archive.into_inner().into_inner(), written_sha256))
 }
 
 #[cfg(test)]

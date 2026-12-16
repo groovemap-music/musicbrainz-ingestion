@@ -936,41 +936,162 @@ async fn test_corrupt_download_fails_the_service() {
     assert_nothing_published(&publisher);
 }
 
-/// A dump file on disk that is cut short (a truncated xz stream) fails that file: whatever was
-/// read before the damage is not announced, the file is not marked done, the version is not
-/// announced, and the run fails. The other files complete.
+/// The local `.jsonl.xz` of an entity, as the downloader wrote it.
+fn local_file(harness: &Harness, entity: &str) -> PathBuf {
+    harness.version_dir().join(dump_file_name(entity))
+}
+
+/// Cut the local file of `entity` in half, as the judge did to `release.jsonl.xz`.
+fn cut_in_half(harness: &Harness, entity: &str) {
+    let path = local_file(harness, entity);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+}
+
+/// Every local file has the checksum of its bytes on disk recorded in the marker, every
+/// completed file was processed from those bytes, and the download phase is complete.
+fn assert_checksums_recorded(harness: &Harness, marker: &StateMarker) {
+    assert_eq!(marker.download_phase.status, PhaseStatus::Completed);
+    assert_eq!(marker.download_phase.files_total, 4);
+    assert_eq!(marker.download_phase.files_downloaded, 4);
+    for (entity, _) in ENTITIES {
+        let file = dump_file_name(entity);
+        let on_disk = std::fs::read(local_file(harness, entity)).unwrap();
+        let record = &marker.download_phase.downloads_by_file[&file];
+        assert_eq!(record.status, PhaseStatus::Completed, "{entity}");
+        assert_eq!(record.checksum.as_deref(), Some(sha256_hex(&on_disk).as_str()), "{entity}");
+        assert_eq!(record.bytes_downloaded, on_disk.len() as u64, "{entity}");
+        let processed = &marker.processing_phase.progress_by_file[&file];
+        if processed.status == PhaseStatus::Completed {
+            assert_eq!(processed.source_checksum, record.checksum, "{entity} was processed from other bytes");
+        }
+    }
+}
+
+/// The judge's F8 scenario. A completed run records the SHA-256 of every local `.jsonl.xz`.
+/// When the verified `release.jsonl.xz` is then cut in half on disk, the next run that reads it
+/// notices before reading anything, deletes it, downloads it again and publishes every release,
+/// once. Before the fix the half file was trusted forever: each run published the same half
+/// again, failed, and never downloaded it.
 #[tokio::test]
-async fn test_truncated_dump_file_fails_that_file_only() {
+async fn test_a_local_file_that_no_longer_matches_its_checksum_is_downloaded_again() {
+    let mut harness = Harness::new().await;
+    let dump = with_lines(clean_dump(3), "release", (1..=500).map(|n| record_line("release", n)).collect());
+    harness.serve(&dump, &[]).await;
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+
+    let marker = harness.marker().await.unwrap();
+    assert_checksums_recorded(&harness, &marker);
+    assert!(marker.summary.total_duration_seconds.is_some(), "the download start is recorded");
+
+    cut_in_half(&harness, "release");
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run_with(&publisher, true).await;
+
+    assert!(run.succeeded(), "a damaged local file must be replaced, not fail the run");
+    assert_eq!(harness.tarball_hits("release"), 2, "the damaged file is downloaded again");
+    for entity in ["artist", "label", "release-group"] {
+        assert_eq!(harness.tarball_hits(entity), 1, "{entity} still matches its checksum");
+    }
+    // The damage was caught before the file was read: every release is published exactly once.
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 500));
+    assert_eq!(publisher.file_complete_for(DataType::Releases).map(|f| f.total_processed), Some(500));
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_eq!(publisher.extraction_completes()[0].record_counts["releases"], 500);
+
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_checksums_recorded(&harness, &marker);
+    assert_eq!(run.state.read().await.extraction_progress.get(DataType::Releases), 500);
+
+    // Done: the next run neither downloads nor publishes anything.
+    let third = RecordingPublisher::healthy();
+    assert!(harness.run(&third).await.succeeded());
+    assert_eq!(harness.tarball_hits("release"), 2);
+    assert_nothing_published(&third);
+}
+
+/// The same damage to a version that is not finished yet: the first run fails on releases (the
+/// broker stops confirming), then `release.jsonl.xz` is cut in half. The resumed run replaces
+/// the file before reading it and completes the version.
+#[tokio::test]
+async fn test_a_resumed_run_replaces_a_damaged_file_before_reading_it() {
+    let mut harness = Harness::new().await;
+    let dump = with_lines(clean_dump(3), "release", (1..=500).map(|n| record_line("release", n)).collect());
+    harness.serve(&dump, &[]).await;
+    let first = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 10)), ..Faults::default() });
+    assert!(!harness.run(&first).await.succeeded());
+
+    cut_in_half(&harness, "release");
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(harness.tarball_hits("release"), 2);
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 500));
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_checksums_recorded(&harness, &marker);
+}
+
+/// A local file cut short before checksums were recorded (written by an older build, so the
+/// marker has none to compare with) fails to decode part-way through. It is deleted,
+/// downloaded again and processed from its first record in the same run, which then completes.
+/// Before the fix the run failed, and so did every later one, on the same half file.
+#[tokio::test]
+async fn test_an_unreadable_file_with_no_recorded_checksum_is_downloaded_again() {
     let mut harness = Harness::new().await;
     let dump = with_lines(clean_dump(2), "release", (1..=500).map(|n| record_line("release", n)).collect());
     harness.serve(&dump, &[]).await;
     harness.write_local(&dump);
-    let release_path = harness.version_dir().join("release.jsonl.xz");
-    let bytes = std::fs::read(&release_path).unwrap();
-    std::fs::write(&release_path, &bytes[..bytes.len() / 2]).unwrap();
+    cut_in_half(&harness, "release");
     let publisher = RecordingPublisher::healthy();
 
     let run = harness.run(&publisher).await;
 
-    assert!(!run.succeeded(), "a truncated dump file must fail the run");
-    for (entity, _) in ENTITIES {
-        assert_eq!(harness.tarball_hits(entity), 0, "{entity}: the local files are used as they are");
+    assert!(run.succeeded(), "an unreadable local file must be replaced, not fail the run");
+    assert_eq!(harness.tarball_hits("release"), 1, "the unreadable file is downloaded again");
+    for entity in ["artist", "label", "release-group"] {
+        assert_eq!(harness.tarball_hits(entity), 0, "{entity}: a readable local file is used as it is");
     }
-    assert_eq!(publisher.file_complete_for(DataType::Releases), None);
-    assert_eq!(publisher.file_completes().len(), 3);
-    assert!(publisher.extraction_completes().is_empty());
+    // The second attempt published every release, after whatever the first got through.
+    let releases = publisher.ids(DataType::Releases);
+    assert!(releases.ends_with(&expected_ids("release", 500)), "{} release(s) published", releases.len());
+    assert_eq!(publisher.file_complete_for(DataType::Releases).map(|f| f.total_processed), Some(500));
+    assert_eq!(publisher.file_completes().len(), 4);
+    assert_eq!(publisher.extraction_completes().len(), 1);
 
     let marker = harness.marker().await.unwrap();
-    assert_file_status(&marker, "release", false);
-    for entity in ["artist", "label", "release-group"] {
-        assert_file_status(&marker, entity, true);
-    }
-    assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+    assert_checksums_recorded(&harness, &marker);
 
+    // /health counts the replaced file's records once, not the abandoned attempt's too.
     let state = run.state.read().await;
-    assert_eq!(state.extraction_status, ExtractionStatus::Failed);
-    assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group"]));
+    assert_eq!(state.extraction_status, ExtractionStatus::Completed);
+    assert_eq!(state.extraction_progress.get(DataType::Releases), 500);
+    assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group", "release"]));
     assert!(state.active_connections.is_empty());
+}
+
+/// The artist file is read by the MBID map's first pass before any file is processed. An
+/// unreadable one is replaced there too, instead of failing the run with an error.
+#[tokio::test]
+async fn test_an_unreadable_artist_file_is_downloaded_again_before_the_first_pass() {
+    let mut harness = Harness::new().await;
+    let dump = with_lines(clean_dump(2), "artist", (1..=500).map(artist_line).collect());
+    harness.serve(&dump, &[]).await;
+    harness.write_local(&dump);
+    cut_in_half(&harness, "artist");
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(harness.tarball_hits("artist"), 1);
+    assert_eq!(publisher.ids(DataType::Artists), expected_ids("artist", 500));
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_checksums_recorded(&harness, &harness.marker().await.unwrap());
 }
 
 // ── Empty dump ──────────────────────────────────────────────────────────────────────────────

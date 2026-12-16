@@ -28,7 +28,11 @@ flowchart LR
 `YYYYMMDD-HHMMSS` directory name. For each entity, the downloader streams the `.tar.xz`
 response through SHA-256 verification, extracts only its expected `mbdump/<entity>`
 entry, recompresses it as `.jsonl.xz`, and atomically exposes the final file after
-verification. Partial `.tmp` files are not complete inputs.
+verification. Partial `.tmp` files are not complete inputs. The SHA-256 of each `.jsonl.xz` it
+writes is recorded in the state marker. Before a run reads a file it checks the file against
+that checksum. A file that no longer matches, or that cannot be decoded, is deleted and
+downloaded again in the same run (see
+[local file checksums and repair](state-marker-system.md#local-file-checksums-and-repair)).
 
 The service checks for a newer version every `PERIODIC_CHECK_DAYS` days (default 15).
 Pass `--force-reprocess` or set `FORCE_REPROCESS=true` to reprocess the selected version.

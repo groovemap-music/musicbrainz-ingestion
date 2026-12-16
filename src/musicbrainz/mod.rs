@@ -11,6 +11,7 @@ pub mod record_floor;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
@@ -208,7 +209,7 @@ async fn run_with_connection(
     info!("📋 Using MusicBrainz dump version: {} from {:?}", version, versioned_root);
 
     // Discover dump files in the versioned directory
-    let dump_files = discover_mb_dump_files(&versioned_root)?;
+    let mut dump_files = discover_mb_dump_files(&versioned_root)?;
 
     if dump_files.is_empty() {
         warn!("⚠️ No MusicBrainz dump files found after download");
@@ -217,29 +218,45 @@ async fn run_with_connection(
         return Ok(true);
     }
 
-    // Check state marker — skip if already completed and not force_reprocess
+    // Check state marker — skip if already completed and not force_reprocess. A forced run starts
+    // a new marker too, but keeps the checksums recorded for the files on disk: they are what
+    // tells this run whether those files are still the bytes that were downloaded.
     let marker_path = StateMarker::musicbrainz_file_path(&config.musicbrainz_root, &version);
+    let loaded_marker = StateMarker::load(&marker_path).await?;
     let mut state_marker = if force_reprocess {
         info!("🔄 Force reprocess requested, creating new state marker");
-        StateMarker::new(version.clone())
+        loaded_marker.map(|m| m.restarted()).unwrap_or_else(|| StateMarker::new(version.clone()))
     } else {
-        StateMarker::load(&marker_path).await?.unwrap_or_else(|| StateMarker::new(version.clone()))
+        loaded_marker.unwrap_or_else(|| StateMarker::new(version.clone()))
     };
 
     let decision = state_marker.should_process();
     match decision {
-        ProcessingDecision::Skip => {
+        ProcessingDecision::Skip => {}
+        ProcessingDecision::Reprocess => {
+            warn!("⚠️ Will re-process MusicBrainz version {}", version);
+            state_marker = state_marker.restarted();
+        }
+        ProcessingDecision::Continue => {
+            info!("🔄 Will continue processing MusicBrainz version {}", version);
+        }
+    }
+
+    // Record the files this run's download wrote, with the checksums of their bytes. A file
+    // downloaded again with bytes other than the ones a completed file was processed from is
+    // re-queued, and the version is then no longer done.
+    let requeued = record_download_pass(&mut state_marker, dump_files.len(), download_result.fetched());
+    if decision == ProcessingDecision::Skip {
+        if requeued {
+            info!("🔄 MusicBrainz version {} was processed from bytes that were since replaced, processing it again", version);
+        } else {
+            if !download_result.fetched().is_empty() {
+                state_marker.save(&marker_path).await?;
+            }
             info!("✅ MusicBrainz version {} already processed, skipping", version);
             let mut s = state.write().await;
             s.extraction_status = ExtractionStatus::Completed;
             return Ok(true);
-        }
-        ProcessingDecision::Reprocess => {
-            warn!("⚠️ Will re-process MusicBrainz version {}", version);
-            state_marker = StateMarker::new(version.clone());
-        }
-        ProcessingDecision::Continue => {
-            info!("🔄 Will continue processing MusicBrainz version {}", version);
         }
     }
 
@@ -285,22 +302,82 @@ async fn run_with_connection(
     // the resumed now() would make brainztableinator's stale-row purge wipe those rows.
     let processing_started_at = state_marker.processing_phase.started_at.unwrap_or(extraction_started_at);
 
-    let state_marker = Arc::new(tokio::sync::Mutex::new(state_marker));
+    // Before anything is read, check every file this run will read against the checksum
+    // recorded when it was downloaded, and download again any file that no longer matches. The
+    // artist file is always read, by the first pass below, even when artists are complete. A
+    // file this run just downloaded was hashed as it was written, so it is not read twice.
+    let repair = Repair { downloader: &downloader, version: &version, versioned_root: &versioned_root, marker_path: &marker_path, shutdown };
+    let just_fetched: Vec<&str> = download_result.fetched().iter().map(|f| f.file_name.as_str()).collect();
+    let to_read: Vec<(DataType, PathBuf)> = dump_files
+        .iter()
+        .filter(|(dt, path)| {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+            let will_read = **dt == DataType::Artists
+                || state_marker.processing_phase.progress_by_file.get(file_name).is_none_or(|f| f.status != PhaseStatus::Completed);
+            will_read && !just_fetched.contains(&file_name)
+        })
+        .map(|(dt, path)| (*dt, path.clone()))
+        .collect();
+    let damaged = match verify_dump_files(&to_read, &mut state_marker, shutdown).await {
+        Ok(damaged) => damaged,
+        Err(e) if e.is::<DownloadInterrupted>() => {
+            state_marker.save(&marker_path).await?;
+            info!("🛑 Shutdown requested while verifying the MusicBrainz dump files, stopping");
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    state_marker.save(&marker_path).await?;
+    if !damaged.is_empty() {
+        match repair.replace(&damaged, &mut state_marker, dump_files.len()).await {
+            Ok(files) => dump_files = files,
+            Err(e) if e.is::<DownloadInterrupted>() => {
+                info!("🛑 Shutdown requested while downloading a damaged MusicBrainz dump file again, stopping");
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 
-    // First pass: build MBID→Discogs ID map for artist relationship target resolution
-    let artist_discogs_map = if let Some(artist_path) = dump_files.get(&DataType::Artists) {
+    // First pass: build MBID→Discogs ID map for artist relationship target resolution. A file
+    // that cannot be read (its xz stream is cut short or corrupt) is downloaded again, once.
+    let artist_discogs_map = if let Some(artist_path) = dump_files.get(&DataType::Artists).cloned() {
         info!("🔍 First pass: building MBID→Discogs ID map for artists...");
-        let path = artist_path.clone();
-        tokio::task::spawn_blocking(move || build_mbid_discogs_map_from_file(&path, "artist")).await??
+        let first_try = {
+            let path = artist_path.clone();
+            tokio::task::spawn_blocking(move || build_mbid_discogs_map_from_file(&path, "artist")).await?
+        };
+        match first_try {
+            Ok(map) => map,
+            Err(read_error) => {
+                let damaged = [DamagedFile { data_type: DataType::Artists, path: artist_path, reason: format!("{read_error:#}") }];
+                match repair.replace(&damaged, &mut state_marker, dump_files.len()).await {
+                    Ok(files) => dump_files = files,
+                    Err(e) if e.is::<DownloadInterrupted>() => {
+                        info!("🛑 Shutdown requested while downloading a damaged MusicBrainz dump file again, stopping");
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+                let path = dump_files.get(&DataType::Artists).cloned().context("the artist dump file is missing after downloading it again")?;
+                tokio::task::spawn_blocking(move || build_mbid_discogs_map_from_file(&path, "artist")).await??
+            }
+        }
     } else {
         HashMap::new()
     };
+
+    let state_marker = Arc::new(tokio::sync::Mutex::new(state_marker));
 
     let mut record_counts: HashMap<String, u64> = HashMap::new();
     let mut skipped_line_counts: HashMap<String, u64> = HashMap::new();
     let mut success = true;
 
-    for (data_type, file_path) in &dump_files {
+    // Each file once, in discovery order. A file found unreadable part-way through is downloaded
+    // again and goes back to the front of the queue, marked so it is not replaced twice.
+    let mut queue: std::collections::VecDeque<(DataType, PathBuf, bool)> = dump_files.iter().map(|(dt, path)| (*dt, path.clone(), false)).collect();
+    while let Some((data_type, file_path, replaced)) = queue.pop_front() {
+        let (data_type, file_path) = (&data_type, &file_path);
         // Check for shutdown between files — allows graceful exit without waiting
         // for the next (potentially multi-GB) file to finish processing.
         if shutdown.is_cancelled() {
@@ -335,11 +412,13 @@ async fn run_with_connection(
             sm.save(&marker_path).await?;
         }
 
-        // Track active connection
-        {
+        // Track active connection, and remember the type's count so an attempt abandoned to
+        // replace a damaged file can be taken back off /health.
+        let progress_before = {
             let mut s = state.write().await;
             s.active_connections.insert(*data_type, file_name.to_string());
-        }
+            s.extraction_progress.get(*data_type)
+        };
 
         // The INTERNAL root span for this file's processing. `parse` and every
         // `publish {destination}` below hang off it, and it stays alive until the whole
@@ -393,11 +472,15 @@ async fn run_with_connection(
         // Wait for all stages — use per-file success flag to avoid cross-file bleed
         let mut file_success = true;
 
+        // The parser fails only when it cannot read the file: it is missing, or its xz stream
+        // is cut short or corrupt. Lines it cannot parse are skipped and counted, not errors.
+        let mut read_error = None;
         let parse_summary = match parser_handle.await {
             Ok(Ok(summary)) => summary,
             Ok(Err(e)) => {
                 error!("❌ MusicBrainz parser failed for {}: {}", data_type, e);
                 file_success = false;
+                read_error = Some(format!("{e:#}"));
                 ParseSummary::default()
             }
             Err(e) => {
@@ -431,6 +514,37 @@ async fn run_with_connection(
                 error!("❌ MusicBrainz publisher task panicked for {}: {}", data_type, e);
                 file_success = false;
             }
+        }
+
+        // A dump file that cannot be read was damaged on disk after it was verified, or was
+        // written by an older build that recorded no checksum for it. Either way the bytes are
+        // bad and reading them again gives the same error, on this run and every later one.
+        // Delete the file, download it again and process it from its first record. Only once:
+        // a file that is still unreadable after a verified download fails as before.
+        if let Some(reason) = read_error
+            && !replaced
+        {
+            {
+                let mut s = state.write().await;
+                s.extraction_progress.set(*data_type, progress_before);
+                s.active_connections.remove(data_type);
+            }
+            let damaged = [DamagedFile { data_type: *data_type, path: file_path.clone(), reason }];
+            let mut sm = state_marker.lock().await;
+            match repair.replace(&damaged, &mut sm, dump_files.len()).await {
+                Ok(files) => match files.get(data_type) {
+                    Some(path) => {
+                        queue.push_front((*data_type, path.clone(), true));
+                        continue;
+                    }
+                    None => error!("❌ The MusicBrainz {} dump file is missing after downloading it again", data_type),
+                },
+                Err(e) => error!("❌ Could not download the damaged MusicBrainz {} dump file again: {:#}", data_type, e),
+            }
+            sm.save(&marker_path).await?;
+            drop(sm);
+            let mut s = state.write().await;
+            s.active_connections.insert(*data_type, file_name.to_string());
         }
 
         // A skipped line is a record that was never published. Past the configured limit the
@@ -582,6 +696,126 @@ async fn run_with_connection(
     }
 
     Ok(success)
+}
+
+/// Record a successful download pass in `marker`: every file it wrote, with the checksum of the
+/// bytes written, and the download phase as completed.
+///
+/// Returns `true` when a file was downloaded again with bytes other than the ones a completed
+/// processing status was computed from, which re-queues that file (see
+/// [`StateMarker::file_bytes_verified`]).
+fn record_download_pass(marker: &mut StateMarker, files_total: usize, fetched: &[downloader::VerifiedDumpFile]) -> bool {
+    if fetched.is_empty() && marker.download_phase.status == PhaseStatus::Completed {
+        return false;
+    }
+    marker.start_download(files_total);
+    let mut requeued = false;
+    for file in fetched {
+        marker.file_downloaded(&file.file_name, file.bytes);
+        requeued |= marker.file_bytes_verified(&file.file_name, &file.sha256);
+    }
+    marker.complete_download();
+    requeued
+}
+
+/// A local dump file that cannot be trusted, and why.
+struct DamagedFile {
+    data_type: DataType,
+    path: PathBuf,
+    reason: String,
+}
+
+/// Hash every file in `files` and compare it with the checksum the marker recorded for it when
+/// it was downloaded. Returns the files that no longer match, or that cannot be read at all.
+///
+/// A file with no recorded checksum was downloaded by a build that recorded none. Its current
+/// bytes are recorded instead, so any later change to them is caught; if they are already
+/// damaged, reading them fails and the file is replaced then.
+///
+/// Fails with [`downloader::DownloadInterrupted`] when shutdown is requested part-way through.
+async fn verify_dump_files(files: &[(DataType, PathBuf)], marker: &mut StateMarker, shutdown: &CancellationToken) -> Result<Vec<DamagedFile>> {
+    let mut damaged = Vec::new();
+    for (data_type, path) in files {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string();
+        info!("🔍 Verifying the checksum of MusicBrainz dump file {}...", file_name);
+        let hashed = {
+            let path = path.clone();
+            let shutdown = shutdown.clone();
+            tokio::task::spawn_blocking(move || downloader::sha256_file(&path, &shutdown)).await?
+        };
+        let (actual, bytes) = match hashed {
+            Ok(hashed) => hashed,
+            Err(e) if e.is::<downloader::DownloadInterrupted>() => return Err(e),
+            Err(e) => {
+                damaged.push(DamagedFile { data_type: *data_type, path: path.clone(), reason: format!("{e:#}") });
+                continue;
+            }
+        };
+        match marker.recorded_checksum(&file_name) {
+            Some(expected) if expected == actual => info!("✅ {} matches the checksum recorded when it was downloaded", file_name),
+            Some(expected) => {
+                let reason = format!("{file_name} does not match the checksum recorded when it was downloaded (expected {expected}, found {actual})");
+                damaged.push(DamagedFile { data_type: *data_type, path: path.clone(), reason });
+            }
+            None => {
+                warn!("⚠️ {} has no recorded checksum (it predates checksum tracking); recording the bytes on disk, {}", file_name, actual);
+                marker.file_downloaded(&file_name, bytes);
+                marker.file_bytes_verified(&file_name, &actual);
+            }
+        }
+    }
+    Ok(damaged)
+}
+
+/// Replaces damaged local dump files of one version with freshly downloaded, verified ones.
+struct Repair<'a> {
+    downloader: &'a downloader::MbDownloader,
+    version: &'a str,
+    versioned_root: &'a std::path::Path,
+    marker_path: &'a std::path::Path,
+    shutdown: &'a CancellationToken,
+}
+
+impl Repair<'_> {
+    /// Delete every file in `damaged`, download those entities again, record their new
+    /// checksums in `marker`, and return the dump files of the version as they now are.
+    ///
+    /// The marker is saved with the download phase in progress before the download starts, and
+    /// as failed if it fails, so a crash or failure here is seen by the next run's
+    /// [`StateMarker::should_process`].
+    async fn replace(&self, damaged: &[DamagedFile], marker: &mut StateMarker, files_total: usize) -> Result<HashMap<DataType, PathBuf>> {
+        for file in damaged {
+            error!("❌ MusicBrainz {} dump file cannot be trusted: {} — deleting it and downloading it again", file.data_type, file.reason);
+            match tokio::fs::remove_file(&file.path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("Failed to delete the damaged dump file {:?}", file.path)),
+            }
+            if let Some(file_name) = file.path.file_name().and_then(|n| n.to_str()) {
+                marker.forget_download(file_name);
+            }
+        }
+
+        marker.start_download(files_total);
+        marker.save(self.marker_path).await?;
+        let downloaded = match self.downloader.download_version(self.version).await {
+            Ok(downloaded) => downloaded,
+            Err(e) => {
+                if !self.shutdown.is_cancelled() {
+                    marker.fail_download(format!("downloading damaged dump files again failed: {e:#}"));
+                }
+                marker.save(self.marker_path).await?;
+                return Err(e);
+            }
+        };
+        for file in downloaded.fetched() {
+            marker.file_downloaded(&file.file_name, file.bytes);
+            marker.file_bytes_verified(&file.file_name, &file.sha256);
+        }
+        marker.complete_download();
+        marker.save(self.marker_path).await?;
+        downloader::discover_mb_dump_files(self.versioned_root)
+    }
 }
 
 #[cfg(test)]

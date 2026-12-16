@@ -192,7 +192,7 @@ async fn resume_skips_published_entity_but_restarts_leftover_tmp_entity() {
     let downloader = MbDownloader::new(temp_dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(found) if found == version));
+    assert!(matches!(result, MbDownloadResult::Downloaded(found, _) if found == version));
     assert_eq!(std::fs::read(version_dir.join("artist.jsonl.xz")).unwrap(), b"already verified");
     assert!(!version_dir.join("label.jsonl.xz.tmp").exists());
     for entity in ["label", "release-group", "release"] {

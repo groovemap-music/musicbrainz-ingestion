@@ -542,6 +542,71 @@ fn test_identical_redownload_keeps_completion() {
 }
 
 #[test]
+fn test_restarted_marker_keeps_only_the_download_records() {
+    // A forced or restarted run discards processing state, but the checksums of the files on
+    // disk are the only way to notice later that one was damaged, so they must survive.
+    let file = "artist.jsonl.xz";
+    let marker = marker_with_processed_file(file, "checksum-on-disk", 500);
+
+    let restarted = marker.restarted();
+
+    assert_eq!(restarted.current_version, marker.current_version);
+    assert_eq!(restarted.recorded_checksum(file), Some("checksum-on-disk"));
+    assert_eq!(restarted.download_phase.files_downloaded, 1);
+    assert_eq!(restarted.download_phase.bytes_downloaded, 1024);
+    assert_eq!(restarted.download_phase.status, PhaseStatus::Pending);
+    assert!(restarted.download_phase.started_at.is_none(), "the restarted run's duration starts with its own download");
+    assert!(restarted.processing_phase.progress_by_file.is_empty());
+    assert_eq!(restarted.summary.overall_status, PhaseStatus::Pending);
+    assert_eq!(restarted.should_process(), ProcessingDecision::Continue);
+}
+
+#[test]
+fn test_start_download_keeps_the_records_of_files_on_disk() {
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    let first_start = marker.download_phase.started_at;
+
+    marker.start_download(4);
+
+    assert_eq!(marker.download_phase.status, PhaseStatus::InProgress);
+    assert_eq!(marker.recorded_checksum("artist.jsonl.xz"), Some("checksum-on-disk"));
+    assert_eq!(marker.download_phase.files_downloaded, 1);
+    assert_eq!(marker.download_phase.started_at, first_start, "the version's download started with its first pass");
+    assert!(marker.download_phase.completed_at.is_none());
+}
+
+#[test]
+fn test_forget_download_drops_a_damaged_file_and_recounts() {
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    marker.file_downloaded("label.jsonl.xz", 2048);
+    marker.file_bytes_verified("label.jsonl.xz", "label-checksum");
+
+    marker.forget_download("artist.jsonl.xz");
+
+    assert_eq!(marker.recorded_checksum("artist.jsonl.xz"), None);
+    assert_eq!(marker.recorded_checksum("label.jsonl.xz"), Some("label-checksum"));
+    assert_eq!(marker.download_phase.files_downloaded, 1);
+    assert_eq!(marker.download_phase.bytes_downloaded, 2048);
+}
+
+#[test]
+fn test_failed_redownload_restarts_or_resumes_on_the_next_run() {
+    // A download of a damaged file that fails leaves the download phase Failed. With nothing
+    // processed yet the next run starts over; with a completed file it resumes.
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_download(4);
+    marker.fail_download("downloading damaged dump files again failed: HTTP 503".to_string());
+    assert_eq!(marker.download_phase.status, PhaseStatus::Failed);
+    assert_eq!(marker.download_phase.errors.len(), 1);
+    assert_eq!(marker.should_process(), ProcessingDecision::Reprocess);
+
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    marker.start_download(4);
+    marker.fail_download("downloading damaged dump files again failed: HTTP 503".to_string());
+    assert_eq!(marker.should_process(), ProcessingDecision::Continue);
+}
+
+#[test]
 fn test_unknown_provenance_keeps_completed() {
     // A marker written before source_checksum existed has unknown provenance; leave it alone
     // rather than speculatively re-processing every file on the next run.
