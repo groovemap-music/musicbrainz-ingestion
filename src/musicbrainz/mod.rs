@@ -149,6 +149,17 @@ pub async fn process_musicbrainz_data(
         s.extraction_status = ExtractionStatus::Running;
     }
 
+    // Reach the broker BEFORE the download: a wrong host, password or user must fail in the
+    // first seconds with its cause, not hours later after a multi-GB download.
+    let mq = mq_factory
+        .create(&config.amqp_connection, &config.musicbrainz_exchange_prefix)
+        .await
+        .context("Failed to connect to message queue for MusicBrainz")?;
+
+    for data_type in DataType::musicbrainz() {
+        mq.setup_exchange(data_type).await?;
+    }
+
     // Download latest MusicBrainz dump if needed. The download can take hours, so the
     // downloader watches `shutdown` itself (between network chunks, during retry and
     // rate-limit waits) and gives up with `DownloadInterrupted`, removing any partial file.
@@ -206,17 +217,6 @@ pub async fn process_musicbrainz_data(
         ProcessingDecision::Continue => {
             info!("🔄 Will continue processing MusicBrainz version {}", version);
         }
-    }
-
-    // Create message queue connection with MusicBrainz exchange prefix
-    let mq = mq_factory
-        .create(&config.amqp_connection, &config.musicbrainz_exchange_prefix)
-        .await
-        .context("Failed to connect to message queue for MusicBrainz")?;
-
-    // Declare exchanges for MusicBrainz data types
-    for data_type in DataType::musicbrainz() {
-        mq.setup_exchange(data_type).await?;
     }
 
     // Start processing phase — wrap in Arc<Mutex> for shared access across loop iterations

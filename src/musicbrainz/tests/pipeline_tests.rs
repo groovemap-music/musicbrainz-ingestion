@@ -269,3 +269,39 @@ async fn test_lines_that_are_not_records_are_never_published() {
     assert_eq!(extraction_completes[0].record_counts["artists"], 3);
     assert_eq!(extraction_completes[0].skipped_line_counts["artists"], 4);
 }
+
+/// A factory whose broker is unreachable (wrong host, password or user).
+struct UnreachableBrokerFactory;
+
+#[async_trait]
+impl MessageQueueFactory for UnreachableBrokerFactory {
+    async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn MessagePublisher>> {
+        anyhow::bail!("Failed to establish AMQP connection")
+    }
+}
+
+/// The broker is contacted BEFORE the multi-GB download: an unreachable broker fails the run at
+/// once, with the connection cause, and the dump server is never touched. Before the fix the
+/// download (and recompression) ran first, so a bad host or password surfaced hours in.
+#[tokio::test]
+async fn test_unreachable_broker_fails_before_any_download() {
+    let root = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let index = server.mock("GET", "/").with_status(200).with_body("").expect(0).create_async().await;
+
+    let config = Arc::new(ExtractorConfig {
+        musicbrainz_root: root.path().to_path_buf(),
+        musicbrainz_dump_url: format!("{}/", server.url()),
+        ..ExtractorConfig::default()
+    });
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let factory: Arc<dyn MessageQueueFactory> = Arc::new(UnreachableBrokerFactory);
+
+    let err = process_musicbrainz_data(config, state, CancellationToken::new(), false, factory).await.unwrap_err();
+
+    let chain = format!("{err:#}");
+    assert!(chain.contains("Failed to connect to message queue for MusicBrainz"), "{chain}");
+    assert!(chain.contains("Failed to establish AMQP connection"), "cause must be kept: {chain}");
+    index.assert_async().await;
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0, "nothing may be downloaded");
+}
