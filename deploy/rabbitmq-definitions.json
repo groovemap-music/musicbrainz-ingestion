@@ -1,0 +1,18 @@
+{
+  "vhosts": [{ "name": "/" }],
+  "exchanges": [
+    { "name": "groovemap-musicbrainz-artists", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "groovemap-musicbrainz-labels", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "groovemap-musicbrainz-release-groups", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "groovemap-musicbrainz-releases", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+  ],
+  "queues": [
+    { "name": "musicbrainz-events", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "source": "groovemap-musicbrainz-artists", "vhost": "/", "destination": "musicbrainz-events", "destination_type": "queue", "routing_key": "", "arguments": {} },
+    { "source": "groovemap-musicbrainz-labels", "vhost": "/", "destination": "musicbrainz-events", "destination_type": "queue", "routing_key": "", "arguments": {} },
+    { "source": "groovemap-musicbrainz-release-groups", "vhost": "/", "destination": "musicbrainz-events", "destination_type": "queue", "routing_key": "", "arguments": {} },
+    { "source": "groovemap-musicbrainz-releases", "vhost": "/", "destination": "musicbrainz-events", "destination_type": "queue", "routing_key": "", "arguments": {} }
+  ]
+}

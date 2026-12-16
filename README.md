@@ -22,15 +22,51 @@ or wait for Discogs ingestion. The two provider containers may ingest concurrent
 ## Quick start
 
 The service is for operators who run the MusicBrainz producer and developers who change
-it. It needs a reachable RabbitMQ broker and a writable data directory.
+it. It needs a reachable RabbitMQ broker **with a queue bound to its exchanges**, and a
+writable data directory.
+
+**What a first run costs.** The first run downloads the MusicBrainz JSON dump archives
+(artists, labels, release groups, releases; several GB compressed each for the larger
+ones, and `release` is by far the biggest) and extracts them, so budget tens of GB of disk
+under `MUSICBRAINZ_ROOT`, a long download, and hours of parsing and publishing rather than
+minutes. Check the sizes in the dump index (`MUSICBRAINZ_DUMP_URL`) before you start; these
+figures are guidance, not measurements. Progress is checkpointed, so a stopped run resumes.
+
+**Easiest start: Compose.** [`compose.yaml`](compose.yaml) starts a broker with the four
+exchanges and one bound queue, plus the released image:
 
 ```bash
-just image
+docker compose up
+curl http://localhost:8000/health
+```
+
+**Bring your own broker.** The producer publishes every message with the AMQP `mandatory`
+flag to four fanout exchanges. An exchange with no bound queue returns each message as
+unroutable, so the file fails and the run fails. Create the user and bind a queue first
+(the producer declares the exchanges itself, but a queue can only be bound once they exist,
+so declare them here too; the arguments match what the producer declares):
+
+```bash
+rabbitmqctl add_user groovemap groovemap
+rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
+for t in artists labels release-groups releases; do
+  rabbitmqadmin declare exchange name="groovemap-musicbrainz-$t" type=fanout durable=true
+done
+rabbitmqadmin declare queue name=musicbrainz-events durable=true
+for t in artists labels release-groups releases; do
+  rabbitmqadmin declare binding source="groovemap-musicbrainz-$t" destination=musicbrainz-events
+done
+```
+
+Then pull the released image and run it:
+
+```bash
+docker pull ghcr.io/groovemap-music/musicbrainz-ingestion:latest
 docker run --rm -p 8000:8000 \
   --add-host=host.docker.internal:host-gateway \
   -e RABBITMQ_HOST=host.docker.internal \
   -v musicbrainz-data:/musicbrainz-data \
-  musicbrainz-ingestion:local
+  ghcr.io/groovemap-music/musicbrainz-ingestion:latest
 curl http://localhost:8000/health
 ```
 
@@ -38,15 +74,9 @@ curl http://localhost:8000/health
 overrides it to reach a broker on your machine. (`--add-host` makes
 `host.docker.internal` resolve on Linux; Docker Desktop already provides it.) The default
 credentials are `groovemap` / `groovemap`. RabbitMQ's built-in `guest` user only accepts
-loopback connections, so a container cannot use it. On a stock broker, create a matching
-user first:
-
-```bash
-rabbitmqctl add_user groovemap groovemap
-rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
-```
-
-Or use different credentials and pass them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`.
+loopback connections, so a container cannot use it. Or use different credentials and pass
+them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`. To build the image yourself instead
+(a slow, LTO release build), run `just image` and use `musicbrainz-ingestion:local`.
 
 The service checks for a newer MusicBrainz dump when it starts and then every
 `PERIODIC_CHECK_DAYS` days. Use `POST /trigger` to start a run on demand. To change the

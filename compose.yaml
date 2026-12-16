@@ -1,0 +1,35 @@
+# Evaluation stack: a RabbitMQ broker with the four exchanges and one queue bound to all
+# of them, plus the published producer image. The producer publishes with `mandatory`, so
+# a run fails on its first message unless a queue is bound; the definitions file does that.
+# Nothing here consumes the queue, so messages accumulate. Run a real consumer, or purge it.
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: groovemap
+      RABBITMQ_DEFAULT_PASS: groovemap
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbitmq_management load_definitions "/etc/rabbitmq/definitions.json"
+    volumes:
+      - ./deploy/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
+    ports:
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+
+  extractor-musicbrainz:
+    image: ${MUSICBRAINZ_INGESTION_IMAGE:-ghcr.io/groovemap-music/musicbrainz-ingestion:latest}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+    volumes:
+      - musicbrainz-data:/musicbrainz-data
+    ports:
+      - "8000:8000"
+
+volumes:
+  musicbrainz-data:
