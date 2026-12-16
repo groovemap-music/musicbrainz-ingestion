@@ -90,7 +90,10 @@ them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`. To build the image yourself
 (a slow, LTO release build), run `just image` and use `musicbrainz-ingestion:local`.
 
 The service checks for a newer MusicBrainz dump when it starts and then every
-`PERIODIC_CHECK_DAYS` days. Use `POST /trigger` to start a run on demand. To change the
+`PERIODIC_CHECK_DAYS` days. A later run that fails is retried after 5 minutes, then
+after longer waits up to 6 hours, until one succeeds (see [failed runs and
+retries](docs/extraction.md#failed-runs-and-retries)). Use `POST /trigger` to start a run on
+demand. To change the
 code, see [Development](#development).
 
 ## Configuration

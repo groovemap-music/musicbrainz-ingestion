@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
-use tokio::time::{Duration, sleep};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 
@@ -57,6 +57,11 @@ pub async fn run_musicbrainz_loop(
 
     info!("✅ Initial MusicBrainz processing completed successfully");
 
+    // A failed run is retried after a backoff (minutes, then hours) instead of waiting the full
+    // `PERIODIC_CHECK_DAYS`: until a run succeeds, consumers hold a half-published version with
+    // no `extraction_complete`. `retry` is None while the last run succeeded.
+    let mut retry: Option<Retry> = None;
+
     loop {
         if shutdown.is_cancelled() {
             info!("🛑 Shutdown detected, exiting MusicBrainz periodic check loop");
@@ -64,7 +69,8 @@ pub async fn run_musicbrainz_loop(
         }
 
         // Transition Completed → Waiting before sleeping so observers can distinguish
-        // a successful idle period from an active extraction.
+        // a successful idle period from an active extraction. A failed run's status stays
+        // Failed through the wait for its retry.
         {
             let mut s = state.write().await;
             if s.extraction_status == ExtractionStatus::Completed {
@@ -72,50 +78,80 @@ pub async fn run_musicbrainz_loop(
             }
         }
 
-        let check_interval = Duration::from_secs(config.periodic_check_days * 24 * 60 * 60);
-        info!("⏰ Waiting {} days before next MusicBrainz check...", config.periodic_check_days);
+        let wait = match &retry {
+            Some(r) => {
+                let delay = config.retry_delay(r.consecutive_failures);
+                warn!(
+                    "⏳ Retrying MusicBrainz extraction in {:?} ({} failed run(s) in a row; next periodic check would be in {} days)",
+                    delay, r.consecutive_failures, config.periodic_check_days
+                );
+                delay
+            }
+            None => {
+                info!("⏰ Waiting {} days before next MusicBrainz check...", config.periodic_check_days);
+                config.periodic_check_interval()
+            }
+        };
 
-        tokio::select! {
-            _ = sleep(check_interval) => {
-                info!("🔄 Starting periodic check for new MusicBrainz dumps...");
-                let start = Instant::now();
-                match process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), false, mq_factory.clone()).await {
-                    Ok(true) => {
-                        info!("✅ Periodic MusicBrainz check completed successfully in {:?}", start.elapsed());
-                    }
-                    Ok(false) if shutdown.is_cancelled() => {
-                        info!("🛑 Periodic MusicBrainz check stopped by shutdown");
-                    }
-                    Ok(false) => {
-                        error!("❌ Periodic MusicBrainz check completed with errors");
-                    }
-                    Err(e) => {
-                        error!("❌ Periodic MusicBrainz check failed: {}", e);
-                        reset_status_after_failed_check(&state).await;
-                    }
+        let (label, requested_force) = tokio::select! {
+            _ = sleep(wait) => {
+                if retry.is_some() {
+                    info!("🔄 Retrying the failed MusicBrainz extraction...");
+                    ("Retried", false)
+                } else {
+                    info!("🔄 Starting periodic check for new MusicBrainz dumps...");
+                    ("Periodic", false)
                 }
             }
             trigger_force_reprocess = wait_for_trigger(&trigger) => {
                 info!("🔄 MusicBrainz extraction triggered via API (force_reprocess={})...", trigger_force_reprocess);
-                let start = Instant::now();
-                match process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), trigger_force_reprocess, mq_factory.clone()).await {
-                    Ok(true) => info!("✅ Triggered MusicBrainz extraction completed in {:?}", start.elapsed()),
-                    Ok(false) if shutdown.is_cancelled() => info!("🛑 Triggered MusicBrainz extraction stopped by shutdown"),
-                    Ok(false) => error!("❌ Triggered MusicBrainz extraction completed with errors"),
-                    Err(e) => {
-                        error!("❌ Triggered MusicBrainz extraction failed: {}", e);
-                        reset_status_after_failed_check(&state).await;
-                    }
-                }
+                ("Triggered", trigger_force_reprocess)
             }
             _ = shutdown.cancelled() => {
                 info!("🛑 Shutdown requested, stopping MusicBrainz periodic checks");
                 break;
             }
+        };
+
+        // A forced run that failed before it started its new state marker has not reprocessed
+        // anything yet, so whatever runs next is still owed the force.
+        let force_reprocess = requested_force || retry.as_ref().is_some_and(|r| r.force_reprocess);
+        let start = Instant::now();
+        let mut forced_marker_saved = false;
+        let result =
+            process_run(config.clone(), state.clone(), shutdown.clone(), force_reprocess, mq_factory.clone(), &mut forced_marker_saved).await;
+        match result {
+            Ok(true) => {
+                info!("✅ {} MusicBrainz extraction completed successfully in {:?}", label, start.elapsed());
+                retry = None;
+                continue;
+            }
+            Ok(false) if shutdown.is_cancelled() => {
+                info!("🛑 {} MusicBrainz extraction stopped by shutdown", label);
+                continue;
+            }
+            Ok(false) => {
+                error!("❌ {} MusicBrainz extraction completed with errors", label);
+            }
+            Err(e) => {
+                error!("❌ {} MusicBrainz extraction failed: {:#}", label, e);
+                reset_status_after_failed_check(&state).await;
+            }
         }
+        let consecutive_failures = retry.as_ref().map_or(0, |r| r.consecutive_failures) + 1;
+        retry = Some(Retry { consecutive_failures, force_reprocess: force_reprocess && !forced_marker_saved });
     }
 
     Ok(())
+}
+
+/// The retry owed after a failed run.
+struct Retry {
+    /// Failed runs in a row, periodic, triggered or retried; 1 after the first.
+    consecutive_failures: u32,
+    /// The failed run was forced and stopped before its new state marker was saved, so the
+    /// retry must be forced too. Once the marker is saved, a plain run resumes it.
+    force_reprocess: bool,
 }
 
 /// Process MusicBrainz JSONL dump files and publish records to AMQP.
@@ -127,6 +163,20 @@ pub async fn process_musicbrainz_data(
     shutdown: CancellationToken,
     force_reprocess: bool,
     mq_factory: Arc<dyn MessageQueueFactory>,
+) -> Result<bool> {
+    process_run(config, state, shutdown, force_reprocess, mq_factory, &mut false).await
+}
+
+/// [`process_musicbrainz_data`], also reporting through `forced_marker_saved` whether a forced
+/// run got as far as saving its new state marker. Until it has, the run has not started
+/// reprocessing, and a retry of it must be forced as well.
+async fn process_run(
+    config: Arc<ExtractorConfig>,
+    state: Arc<RwLock<ExtractorState>>,
+    shutdown: CancellationToken,
+    force_reprocess: bool,
+    mq_factory: Arc<dyn MessageQueueFactory>,
+    forced_marker_saved: &mut bool,
 ) -> Result<bool> {
     let extraction_started_at = chrono::Utc::now();
 
@@ -161,7 +211,7 @@ pub async fn process_musicbrainz_data(
     // including the early returns (a failed download, a shutdown, an I/O error on the state
     // marker), not only after a full pass: a connection left open holds a broker slot and a
     // channel until the process exits, and the loop opens a new one on every check.
-    let outcome = run_with_connection(&config, &state, &shutdown, force_reprocess, &mq, extraction_started_at).await;
+    let outcome = run_with_connection(&config, &state, &shutdown, force_reprocess, &mq, extraction_started_at, forced_marker_saved).await;
     if let Err(e) = mq.close().await {
         warn!("⚠️ Failed to close the MusicBrainz message queue connection: {}", e);
     }
@@ -177,6 +227,7 @@ async fn run_with_connection(
     force_reprocess: bool,
     mq: &Arc<dyn MessagePublisher>,
     extraction_started_at: chrono::DateTime<chrono::Utc>,
+    forced_marker_saved: &mut bool,
 ) -> Result<bool> {
     use self::downloader::{DownloadInterrupted, MbDownloader, discover_mb_dump_files};
     use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
@@ -269,6 +320,8 @@ async fn run_with_connection(
     if state_marker.processing_phase.status == PhaseStatus::Pending {
         state_marker.start_processing(file_count);
         state_marker.save(&marker_path).await?;
+        // A forced run's new marker is now on disk: from here a plain run resumes the reprocess.
+        *forced_marker_saved = force_reprocess;
         info!("🚀 Starting MusicBrainz processing phase: {} dump file(s)", file_count);
     } else if state_marker.processing_phase.status == PhaseStatus::InProgress {
         // Resume: update total count but do not reset progress counters
