@@ -224,7 +224,8 @@ and no span carries a payload event.
 Acquisition and processing are separate phases of a run — every entity's tarball is
 downloaded, verified, and re-compressed before the first JSONL file is parsed — so an
 entity gets one `extract` root for its download and a second for its parse and publishes,
-rather than one root spanning both.
+rather than one root spanning both. A local file found damaged is downloaded again under a
+new `extract` root of its own.
 
 Every published message carries the producer span's `traceparent` (and `tracestate` when
 one is in play) in its AMQP headers, so a consumer's `process` span joins the extractor's

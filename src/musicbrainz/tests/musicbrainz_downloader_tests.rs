@@ -100,7 +100,7 @@ async fn test_download_latest_new_version() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(v) if v == "20260325-001001"));
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260325-001001"));
 
     let version_dir = dir.path().join("20260325-001001");
     assert!(version_dir.join("artist.jsonl.xz").exists());
@@ -121,6 +121,20 @@ async fn test_download_latest_new_version() {
     let mut artist_content = String::new();
     decoder.read_to_string(&mut artist_content).unwrap();
     assert!(artist_content.contains("test-artist"));
+
+    // Every file written is reported with the SHA-256 and size of the bytes now on disk: the
+    // checksum later runs verify the local file against.
+    let fetched = result.fetched();
+    let mut names: Vec<&str> = fetched.iter().map(|f| f.file_name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["artist.jsonl.xz", "label.jsonl.xz", "release-group.jsonl.xz", "release.jsonl.xz"]);
+    for file in fetched {
+        let on_disk = std::fs::read(version_dir.join(&file.file_name)).unwrap();
+        assert_eq!(file.sha256, hex::encode(Sha256::digest(&on_disk)), "{}", file.file_name);
+        assert_eq!(file.bytes, on_disk.len() as u64, "{}", file.file_name);
+        let (sha256, bytes) = sha256_file(&version_dir.join(&file.file_name), &CancellationToken::new()).unwrap();
+        assert_eq!((sha256.as_str(), bytes), (file.sha256.as_str(), file.bytes), "{}", file.file_name);
+    }
 }
 
 #[tokio::test]
@@ -529,7 +543,7 @@ async fn test_download_latest_retry_on_failure() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(_)));
+    assert!(matches!(result, MbDownloadResult::Downloaded(..)));
     assert!(dir.path().join("20260325-001001/artist.jsonl.xz").exists());
     // Source tarball is deleted after successful extraction to reclaim disk space
     assert!(!dir.path().join("20260325-001001/artist.tar.xz").exists());
@@ -583,7 +597,7 @@ fn test_mb_download_result_version_already_current() {
 
 #[test]
 fn test_mb_download_result_version_downloaded() {
-    let result = MbDownloadResult::Downloaded("20260325-001001".to_string());
+    let result = MbDownloadResult::Downloaded("20260325-001001".to_string(), Vec::new());
     assert_eq!(result.version(), "20260325-001001");
 }
 
@@ -810,7 +824,7 @@ async fn test_download_latest_retry_cleans_up_dest_file() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(_)));
+    assert!(matches!(result, MbDownloadResult::Downloaded(..)));
     // Verify the files exist and the dest file was cleaned up between retries
     assert!(dir.path().join("20260325-001001/artist.jsonl.xz").exists());
     assert!(dir.path().join("20260325-001001/label.jsonl.xz").exists());
@@ -1266,7 +1280,7 @@ async fn test_download_latest_resumes_per_entity() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(v) if v == "20260325-001001"));
+    assert!(matches!(result, MbDownloadResult::Downloaded(v, _) if v == "20260325-001001"));
 
     release_mock.assert_async().await;
     artist_mock.assert_async().await;

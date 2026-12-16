@@ -88,7 +88,16 @@ impl ExtractionProgress {
         }
     }
 
-    #[allow(dead_code)]
+    /// Set the given data type's tally, as when an abandoned attempt's records are taken back.
+    pub fn set(&mut self, data_type: DataType, count: u64) {
+        match data_type {
+            DataType::Artists => self.artists = count,
+            DataType::Labels => self.labels = count,
+            DataType::ReleaseGroups => self.release_groups = count,
+            DataType::Releases => self.releases = count,
+        }
+    }
+
     pub fn get(&self, data_type: DataType) -> u64 {
         match data_type {
             DataType::Artists => self.artists,

@@ -311,11 +311,11 @@ impl StateMarker {
     pub fn should_process(&self) -> ProcessingDecision {
         // A failed or interrupted download phase normally means "start over". That is
         // only safe while nothing has been processed yet: the download layer is
-        // idempotent and self-healing (checksums re-download exactly what is missing or
-        // corrupt), whereas processing progress costs hours of parsing and tens of
-        // millions of republished messages to rebuild. A resumed run re-enters the
-        // download phase on every cycle just to re-verify already-present dumps, so a
-        // crash inside that window must not demote completed files.
+        // idempotent and self-healing (every file a run reads is first checked against the
+        // checksum recorded when it was downloaded, and a missing or damaged file is
+        // downloaded again), whereas processing progress costs hours of parsing and tens of
+        // millions of republished messages to rebuild. A crash while a damaged file is being
+        // downloaded again must not demote the files already completed.
         let download_incomplete = self.download_phase.status == PhaseStatus::Failed || self.download_phase.status == PhaseStatus::InProgress;
 
         if download_incomplete {
@@ -358,14 +358,57 @@ impl StateMarker {
         ProcessingDecision::Continue
     }
 
-    /// Mark download phase as started
+    /// A fresh marker for the same version that keeps only what is known about the files on
+    /// disk: the per-file download records and their checksums.
+    ///
+    /// Used when processing starts over (a forced run, or a download that failed before any
+    /// file was processed). The processing state is discarded, but the checksums are the only
+    /// way to tell later that a local file was damaged, so they must survive.
+    pub fn restarted(&self) -> Self {
+        let mut fresh = Self::new(self.current_version.clone());
+        fresh.download_phase.downloads_by_file = self.download_phase.downloads_by_file.clone();
+        fresh.download_phase.files_total = self.download_phase.files_total;
+        fresh.recount_downloads();
+        fresh
+    }
+
+    /// Mark a download pass as started.
+    ///
+    /// The records of files already on disk are kept: their checksums are what every later run
+    /// verifies those files against before reading them. `started_at` keeps the first pass's
+    /// start, so `total_duration_seconds` spans the version's whole extraction.
     pub fn start_download(&mut self, files_total: usize) {
         self.download_phase.status = PhaseStatus::InProgress;
-        self.download_phase.started_at = Some(Utc::now());
+        self.download_phase.started_at.get_or_insert_with(Utc::now);
+        self.download_phase.completed_at = None;
         self.download_phase.files_total = files_total;
-        self.download_phase.files_downloaded = 0;
-        self.download_phase.bytes_downloaded = 0;
-        self.download_phase.downloads_by_file.clear();
+        self.recount_downloads();
+    }
+
+    /// Mark the download pass as failed with `error`.
+    pub fn fail_download(&mut self, error: String) {
+        self.download_phase.status = PhaseStatus::Failed;
+        self.download_phase.errors.push(error);
+    }
+
+    /// The SHA-256 recorded for the bytes of `filename` when they were downloaded or first
+    /// verified, if any.
+    pub fn recorded_checksum(&self, filename: &str) -> Option<&str> {
+        self.download_phase.downloads_by_file.get(filename).and_then(|s| s.checksum.as_deref())
+    }
+
+    /// Forget the download record of `filename`, whose local file was found damaged and
+    /// deleted. The file is downloaded again and recorded afresh.
+    pub fn forget_download(&mut self, filename: &str) {
+        self.download_phase.downloads_by_file.remove(filename);
+        self.recount_downloads();
+    }
+
+    /// Recompute the download totals from the per-file records.
+    fn recount_downloads(&mut self) {
+        let files = &self.download_phase.downloads_by_file;
+        self.download_phase.files_downloaded = files.values().filter(|s| s.status == PhaseStatus::Completed).count();
+        self.download_phase.bytes_downloaded = files.values().map(|s| s.bytes_downloaded).sum();
     }
 
     /// Mark a file download as started
