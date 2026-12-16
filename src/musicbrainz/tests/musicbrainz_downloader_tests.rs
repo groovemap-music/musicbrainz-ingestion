@@ -1576,3 +1576,34 @@ fn bench_extract_end_to_end() {
     );
     println!("lines parsed by real parser: {}", parse_count(&out));
 }
+
+#[test]
+fn test_prune_old_versions_keeps_the_newest_and_the_current() {
+    let root = tempfile::TempDir::new().unwrap();
+    for v in ["20251101-000001", "20251201-000001", "20260101-000001", "20260201-000001"] {
+        std::fs::create_dir_all(root.path().join(v)).unwrap();
+    }
+    std::fs::create_dir_all(root.path().join("notes")).unwrap();
+    std::fs::write(root.path().join("20250101-000001"), b"a file, not a version directory").unwrap();
+
+    // keep 3 newest with the second newest current: the newer one is left alone.
+    let removed = prune_old_versions(root.path(), "20260101-000001", 3);
+
+    assert_eq!(removed, vec!["20251101-000001".to_string()]);
+    for stays in ["20251201-000001", "20260101-000001", "20260201-000001", "notes", "20250101-000001"] {
+        assert!(root.path().join(stays).exists(), "{stays} stays");
+    }
+}
+
+#[test]
+fn test_prune_old_versions_with_keep_one_leaves_only_the_current() {
+    let root = tempfile::TempDir::new().unwrap();
+    for v in ["20251201-000001", "20260101-000001"] {
+        std::fs::create_dir_all(root.path().join(v)).unwrap();
+    }
+    assert_eq!(prune_old_versions(root.path(), "20260101-000001", 1), vec!["20251201-000001".to_string()]);
+    assert!(root.path().join("20260101-000001").is_dir());
+    // 0 never deletes the current version.
+    assert!(prune_old_versions(root.path(), "20260101-000001", 0).is_empty());
+    assert!(root.path().join("20260101-000001").is_dir());
+}

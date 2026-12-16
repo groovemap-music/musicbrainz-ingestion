@@ -8,6 +8,9 @@ use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 /// The default of `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`.
 pub const DEFAULT_MAX_RECORD_DROP_PERCENT: u64 = 10;
 
+/// How many dump versions stay on disk once a version has been processed.
+pub const DEFAULT_KEEP_VERSIONS: usize = 1;
+
 /// How long the service waits before retrying a run that failed, by consecutive failure: minutes
 /// at first, which outlasts a broker restart or a confirm timeout, then hours, for a longer
 /// outage. Every failure after the last keeps the last delay.
@@ -46,6 +49,11 @@ pub struct ExtractorConfig {
     /// (`MUSICBRAINZ_ACCEPT_RECORD_COUNTS`). It names a version so that it cannot stay
     /// switched on for the next dump.
     pub accept_record_counts_for: Option<String>,
+    /// How many dump version directories stay on disk after a version has been processed
+    /// (`MUSICBRAINZ_KEEP_VERSIONS`, default 1, at least 1): the newest ones, the version just
+    /// processed among them. Older ones are deleted, so the data volume holds one dump (plus
+    /// the one being downloaded) instead of growing by a dump with every new version.
+    pub keep_versions: usize,
     /// The waits before retrying a failed run, by consecutive failure (see
     /// [`ExtractorConfig::retry_delay`]). Not read from the environment: it is
     /// [`DEFAULT_RETRY_DELAYS`] except in tests.
@@ -69,6 +77,7 @@ impl Default for ExtractorConfig {
             max_skipped_lines: 0,
             max_record_drop_percent: DEFAULT_MAX_RECORD_DROP_PERCENT,
             accept_record_counts_for: None,
+            keep_versions: DEFAULT_KEEP_VERSIONS,
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         }
     }
@@ -146,6 +155,14 @@ impl ExtractorConfig {
             .min(100);
         let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
+        // An unparsable or zero value falls back to the default: the version just processed is
+        // always kept, so 0 would mean nothing sensible.
+        let keep_versions = std::env::var("MUSICBRAINZ_KEEP_VERSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(DEFAULT_KEEP_VERSIONS);
+
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
         let progress_log_interval =
@@ -167,6 +184,7 @@ impl ExtractorConfig {
             max_skipped_lines,
             max_record_drop_percent,
             accept_record_counts_for,
+            keep_versions,
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         })
     }

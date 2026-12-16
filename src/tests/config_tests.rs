@@ -355,3 +355,18 @@ fn test_retry_delay_never_exceeds_the_periodic_interval() {
     let config = ExtractorConfig { retry_delays: Vec::new(), ..ExtractorConfig::default() };
     assert_eq!(config.retry_delay(1), config.periodic_check_interval());
 }
+
+#[test]
+#[serial]
+fn test_keep_versions_defaults_to_one_and_ignores_bad_values() {
+    assert_eq!(ExtractorConfig::default().keep_versions, 1);
+    for (value, expected) in [("3", 3), (" 2 ", 2), ("0", 1), ("many", 1), ("-1", 1)] {
+        unsafe {
+            env::set_var("MUSICBRAINZ_KEEP_VERSIONS", value);
+        }
+        assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, expected, "MUSICBRAINZ_KEEP_VERSIONS={value:?}");
+    }
+    unsafe {
+        env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
+    }
+}

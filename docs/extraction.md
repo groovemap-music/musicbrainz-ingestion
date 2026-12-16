@@ -39,6 +39,22 @@ Pass `--force-reprocess` or set `FORCE_REPROCESS=true` to reprocess the selected
 Otherwise the [state marker](state-marker-system.md) skips completed files and resumes an
 incomplete version at file granularity.
 
+
+## Disk budget
+
+Each version is downloaded into its own directory under `MUSICBRAINZ_ROOT`, as four
+`.jsonl.xz` files (artist, label, release-group, release) plus the state marker. Once a version
+is fully processed and announced, the service deletes the older version directories and keeps
+the `MUSICBRAINZ_KEEP_VERSIONS` newest (default 1, minimum 1; the version just processed
+counts). Only directories named like a dump version (`YYYYMMDD-HHMMSS`) are touched. A failed
+or interrupted run deletes nothing, so the previous version stays as the fallback until the
+new one has finished.
+
+Size the volume for `MUSICBRAINZ_KEEP_VERSIONS + 1` dumps: the kept versions plus the new one
+while it downloads, before the older one is deleted. With the default that is two dumps. The
+record-count baseline file in `MUSICBRAINZ_ROOT` is not part of a version directory and is
+kept.
+
 ## Failed runs and retries
 
 If the first run after the service starts fails, the process exits with status 1, after the

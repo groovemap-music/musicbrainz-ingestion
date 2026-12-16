@@ -737,6 +737,12 @@ async fn run_with_connection(
             sm.complete_extraction();
             sm.save(&marker_path).await?;
             info!("✅ MusicBrainz processing completed: version {}", version);
+            // The version is fully processed and announced: the older dumps are dead weight.
+            let root = config.musicbrainz_root.clone();
+            let (current, keep) = (version.clone(), config.keep_versions);
+            if let Err(e) = tokio::task::spawn_blocking(move || downloader::prune_old_versions(&root, &current, keep)).await {
+                warn!("⚠️ Pruning old MusicBrainz dump versions failed: {e}");
+            }
         } else {
             sm.save(&marker_path).await?;
             error!("❌ MusicBrainz processing finished with errors — not marking complete");

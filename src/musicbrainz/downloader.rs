@@ -178,6 +178,49 @@ pub fn find_latest_mb_directory(root: &Path) -> Option<PathBuf> {
     versions.first().map(|v| root.join(v)) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 }
 
+/// Delete the version directories under `root` that a finished `current` version has replaced:
+/// everything but the `keep` newest versions, `current` always among them. Returns the versions
+/// deleted.
+///
+/// Only directories named like a dump version (`YYYYMMDD-HHMMSS`) are touched, symlinks are not
+/// followed, and versions newer than `current` are left alone. A directory that cannot be
+/// deleted is logged and skipped: the next finished version tries again.
+pub fn prune_old_versions(root: &Path, current: &str, keep: usize) -> Vec<String> {
+    let Ok(version_pattern) = regex::Regex::new(r"^\d{8}-\d{6}$") else {
+        return Vec::new();
+    };
+    if !version_pattern.is_match(current) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| version_pattern.is_match(name))
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+
+    let keep = keep.max(1);
+    let mut removed = Vec::new();
+    for (rank, version) in versions.iter().enumerate() {
+        if rank < keep || version.as_str() >= current {
+            continue;
+        }
+        let dir = root.join(version); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                info!("🧹 Deleted old MusicBrainz dump version {} (keeping the {} newest)", version, keep);
+                removed.push(version.clone());
+            }
+            Err(e) => warn!("⚠️ Could not delete old MusicBrainz dump version {:?}: {}", dir, e),
+        }
+    }
+    removed
+}
+
 /// MusicBrainz entity names for download (singular, matching tarball names)
 const MB_ENTITIES: &[&str] = &["artist", "label", "release-group", "release"];
 

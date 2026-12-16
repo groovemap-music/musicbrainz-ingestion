@@ -1610,3 +1610,42 @@ async fn test_publish_failure_on_the_first_run_fails_the_service() {
     assert_eq!(status, ExtractionStatus::Failed);
     assert!(publisher.extraction_completes().is_empty());
 }
+
+// ── Old dump versions ───────────────────────────────────────────────────────────────────────
+
+/// Put a stand-in for an earlier download in the root: a version directory with a dump file.
+fn leave_old_version(harness: &Harness, version: &str) -> PathBuf {
+    let dir = harness.root.path().join(version);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("artist.jsonl.xz"), b"an old dump").unwrap();
+    dir
+}
+
+/// Once a version is processed, the older versions' directories are deleted, so the volume holds
+/// one dump instead of a new one per version.
+#[tokio::test]
+async fn test_a_finished_version_deletes_the_older_versions() {
+    let mut harness = Harness::new().await;
+    let old = leave_old_version(&harness, PREVIOUS_VERSION);
+    let older = leave_old_version(&harness, "20251101-000001");
+    harness.serve(&clean_dump(3), &[]).await;
+
+    assert!(harness.run(&RecordingPublisher::healthy()).await.succeeded());
+
+    assert!(!old.exists(), "the previous version is deleted");
+    assert!(!older.exists(), "every older version is deleted");
+    assert!(harness.version_dir().is_dir(), "the version just processed stays");
+    assert!(harness.marker().await.is_some(), "and so does its state marker");
+}
+
+/// An older version is the fallback until the new one is fully processed, so a failed run keeps it.
+#[tokio::test]
+async fn test_a_failed_run_keeps_the_older_versions() {
+    let mut harness = Harness::new().await;
+    let old = leave_old_version(&harness, PREVIOUS_VERSION);
+    harness.serve(&clean_dump(3), &["artist"]).await;
+
+    assert!(harness.run(&RecordingPublisher::healthy()).await.result.is_err());
+
+    assert!(old.is_dir(), "the previous version stays until the new one has finished");
+}
