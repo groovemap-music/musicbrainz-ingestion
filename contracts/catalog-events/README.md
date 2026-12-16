@@ -41,6 +41,12 @@ type, beside `record_counts`. A file that skips more lines than the producer's
 default both counts are 0; a non-zero count means an operator raised the limit and accepted
 the loss.
 
+Neither event is sent for an entity type with 0 records, and `extraction_complete` is not sent
+while any type's count falls more than the producer's `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`
+(default 10) below the last version it announced, unless an operator accepted that version's
+counts with `MUSICBRAINZ_ACCEPT_RECORD_COUNTS`. So a consumer that purges the rows an
+`extraction_complete` did not refresh is never told to empty a table by a dump that lost them.
+
 Both fields are additive within contract v1. `schemas/event.schema.json` declares them, since
 the control schemas reject unknown properties, without making them required, so a message
 published before they existed still validates and a consumer must treat their absence as

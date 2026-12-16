@@ -105,13 +105,43 @@ once `extraction_complete` arrives: a dropped line would otherwise become a dele
 downstream. Raise the limit only after deciding those records may be lost; the skipped count
 is still published with the completion events.
 
+## Record-count floor
+
+A dump can read cleanly and still be wrong: an upstream export with an empty entity file, or a
+file that lost most of its lines. Consumers purge the rows a completed version did not refresh,
+so announcing such a version would delete those rows downstream. Each entity type's record
+count is therefore held to a floor:
+
+- A type with **0 records** is never announced complete.
+- A type whose count falls more than `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` (default `10`,
+  at most `100`) below the count the **last completed version** announced is refused.
+
+A file that falls below the floor fails as a file with too many skipped lines does: it
+publishes no `file_complete`, is not marked completed, records the reason in
+`processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
+reports failure. Before `extraction_complete` the whole version is checked again, so a type
+with no dump file, or one completed in an earlier session, is held to the same floor.
+
+The baseline is `{MUSICBRAINZ_ROOT}/.mb_last_completed_counts.json`: the version and the
+`record_counts` of the last `extraction_complete` the broker confirmed. It is rewritten each
+time a version is announced. Until the first version is announced there is no baseline, and
+only the 0-record rule applies. A baseline that cannot be read fails the run; fix or delete
+the file.
+
+To announce a version anyway, after deciding its counts are right (MusicBrainz did remove those
+records), set `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` to that dump version, e.g.
+`MUSICBRAINZ_ACCEPT_RECORD_COUNTS=20260101-000001`, and trigger a run. The refusal message
+names the exact value. The override applies to that version only, so it cannot stay switched
+on for the next dump; the accepted counts become the new baseline.
+
 ## Publication and HTTP control
 
 The default RabbitMQ prefix is `groovemap-musicbrainz`, overrideable with
 `MUSICBRAINZ_EXCHANGE_PREFIX`. Each entity has a fanout exchange named
 `{prefix}-{entity}`. A successful file publishes `file_complete` before its marker is
 made durable as completed; a successful version publishes `extraction_complete` only
-after all four files succeed.
+after all four files succeed and its counts pass the [record-count
+floor](#record-count-floor).
 
 The process listens on `HEALTH_PORT` (default `8000`) and exposes:
 

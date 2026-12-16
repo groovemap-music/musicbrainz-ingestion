@@ -114,6 +114,8 @@ numbers fall back to the default.
 | `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
 | `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
+| `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` | `10` | How far, in percent, an entity type's record count may fall below the last completed version's and still be announced. A larger drop, or a type with 0 records, is not announced complete; see [Record-count floor](docs/extraction.md#record-count-floor). |
+| `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` | unset | A dump version whose empty or dropped record counts the operator accepts. It applies to that version only. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
 | `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. During the cooldown `/health` stays up and reports `extraction_status: failed`, and SIGTERM or Ctrl+C exits at once. |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |

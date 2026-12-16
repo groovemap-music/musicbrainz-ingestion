@@ -277,3 +277,46 @@ fn test_from_env_max_skipped_lines_reads_the_limit_and_falls_back_to_strict() {
         env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
     }
 }
+
+#[test]
+#[serial]
+fn test_from_env_record_floor_defaults() {
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT");
+        env::remove_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS");
+    }
+    for config in [ExtractorConfig::default(), ExtractorConfig::from_env().unwrap()] {
+        assert_eq!(config.max_record_drop_percent, 10);
+        assert_eq!(config.accept_record_counts_for, None, "no version's low counts are accepted unless one is named");
+    }
+}
+
+#[test]
+#[serial]
+fn test_from_env_record_floor_reads_the_limit_and_the_accepted_version() {
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", " 25 ");
+        env::set_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", " 20260101-000001 ");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    assert_eq!(config.max_record_drop_percent, 25);
+    assert_eq!(config.accept_record_counts_for.as_deref(), Some("20260101-000001"));
+
+    // Past 100 is capped; an unparsable value falls back to the default, never to "no limit";
+    // an empty override names no version.
+    for (value, expected) in [("250", 100), ("-1", 10), ("ten", 10)] {
+        unsafe {
+            env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", value);
+        }
+        assert_eq!(ExtractorConfig::from_env().unwrap().max_record_drop_percent, expected, "{value}");
+    }
+    unsafe {
+        env::set_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "  ");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().accept_record_counts_for, None);
+
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT");
+        env::remove_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS");
+    }
+}

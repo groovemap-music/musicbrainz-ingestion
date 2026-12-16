@@ -47,3 +47,10 @@ A file is marked complete only after its `file_complete` event is accepted by Ra
 The version is marked complete only after `extraction_complete` is accepted for all four
 MusicBrainz exchanges. A restart therefore cannot skip a completion signal that was never
 delivered.
+
+Neither signal is sent for a type that falls below the [record-count
+floor](extraction.md#record-count-floor): 0 records, or a drop past
+`MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` from the last completed version. The reason is kept in
+`processing_phase.errors`. The counts of each announced version are written beside the
+version directories, to `{MUSICBRAINZ_ROOT}/.mb_last_completed_counts.json`, as the baseline
+the next version is held to. Like the markers it is runtime state and must not be committed.
