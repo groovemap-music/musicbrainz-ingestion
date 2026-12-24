@@ -23,6 +23,72 @@ pub const DEFAULT_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(6 * 60 * 60),
 ];
 
+/// One environment variable the binary reads: the single description `--help` and the README
+/// table are written from, kept next to the code that reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvSetting {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub help: &'static str,
+}
+
+const fn setting(name: &'static str, default: &'static str, help: &'static str) -> EnvSetting {
+    EnvSetting { name, default, help }
+}
+
+/// Every environment variable the binary reads. `--help` lists exactly these, and
+/// `tests/help_test.rs` fails when the source reads a variable that is missing here.
+pub const ENV_SETTINGS: &[EnvSetting] = &[
+    setting("RABBITMQ_HOST", "rabbitmq", "Broker host."),
+    setting("RABBITMQ_PORT", "5672", "Broker port."),
+    setting("RABBITMQ_USERNAME", "groovemap", "Broker user. RABBITMQ_USERNAME_FILE reads it from a file."),
+    setting("RABBITMQ_PASSWORD", "groovemap", "Broker password. RABBITMQ_PASSWORD_FILE reads it from a file."),
+    setting("MUSICBRAINZ_ROOT", "/musicbrainz-data", "Where dumps and state markers are stored."),
+    setting("MUSICBRAINZ_DUMP_URL", "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/", "Source of the MusicBrainz JSON dumps."),
+    setting("MUSICBRAINZ_EXCHANGE_PREFIX", "groovemap-musicbrainz", "Prefix of the RabbitMQ exchange names."),
+    setting("PERIODIC_CHECK_DAYS", "15", "Days between checks for a new dump (at least 1)."),
+    setting("MUSICBRAINZ_KEEP_VERSIONS", "1", "Dump versions kept on disk once one is processed (at least 1)."),
+    setting("FORCE_REPROCESS", "false", "Reprocess the selected version; same as --force-reprocess."),
+    setting("HEALTH_PORT", "8000", "Port of the HTTP control server."),
+    setting("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
+    setting("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
+    setting("MAX_WORKERS", "CPU count", "Worker threads."),
+    setting("BATCH_SIZE", "100", "Records per AMQP batch."),
+    setting("QUEUE_SIZE", "5000", "Internal queue size."),
+    setting("PROGRESS_LOG_INTERVAL", "1000", "Records between progress log lines."),
+    setting("STATE_SAVE_INTERVAL", "5000", "Records between state-marker checkpoints."),
+    setting("MUSICBRAINZ_MAX_SKIPPED_LINES", "0", "Unparsable lines a dump file may have and still count as extracted."),
+    setting(
+        "MUSICBRAINZ_MAX_RECORD_DROP_PERCENT",
+        "10",
+        "Percent an entity type's record count may fall below the last completed version's (at most 100).",
+    ),
+    setting("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "unset", "One dump version whose low record counts the operator accepts."),
+    setting("MUSICBRAINZ_XZ_THREADS", "min(CPU count, 6)", "Threads for the xz re-encode of a dump file."),
+    setting("LOG_LEVEL", "INFO", "DEBUG, INFO, WARNING (or WARN), ERROR or CRITICAL, case-insensitive."),
+    setting("FAILURE_COOLDOWN_SECS", "600", "Seconds to sleep before exiting after a failed run; 0 disables."),
+    setting("ENVIRONMENT", "unset", "Value of the `environment` field of every log line."),
+    setting("OTEL_EXPORTER_OTLP_ENDPOINT", "unset", "Collector base URL; unset disables metrics and traces."),
+    setting("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "unset", "Per-signal override of the metrics endpoint."),
+    setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "unset", "Per-signal override of the traces endpoint."),
+    setting("OTEL_METRICS_EXPORTER", "otlp", "`none` disables metrics export."),
+    setting("OTEL_TRACES_EXPORTER", "otlp", "`none` disables span export."),
+    setting("OTEL_METRIC_EXPORT_INTERVAL", "60000", "Metric export period in milliseconds."),
+    setting("OTEL_SERVICE_NAME", "musicbrainz-ingestion", "The service.name resource attribute."),
+    setting("OTEL_RESOURCE_ATTRIBUTES", "unset", "Extra resource attributes, key=value pairs."),
+    setting("OTEL_TRACES_SAMPLER", "parentbased_traceidratio", "Trace sampler name."),
+    setting("OTEL_TRACES_SAMPLER_ARG", "1.0", "Sampling ratio, 0.0 to 1.0."),
+];
+
+/// The `--help` section listing [`ENV_SETTINGS`], one variable per entry with its default.
+pub fn env_help() -> String {
+    let mut out = String::from("Environment variables:\n");
+    for s in ENV_SETTINGS {
+        out.push_str(&format!("  {}  (default: {})\n      {}\n", s.name, s.default, s.help));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractorConfig {
     pub amqp_connection: String,

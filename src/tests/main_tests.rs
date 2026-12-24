@@ -74,20 +74,8 @@ async fn test_setup_shutdown_handler_starts_uncancelled() {
 }
 
 #[test]
-fn test_ascii_art_omits_retired_repository_identity() {
-    print_ascii_art();
-}
-
-#[test]
 fn test_startup_banner_message_reflects_repository() {
     assert_eq!(startup_banner_message(), "🚀 Starting GrooveMap musicbrainz-ingestion");
-}
-
-#[test]
-fn test_ascii_art_uses_repository_identity() {
-    let banner = ascii_art();
-    assert!(banner.contains("musicbrainz-ingestion"));
-    assert!(!banner.contains("rust-extractor"));
 }
 
 // ── failure-cooldown parser ───────────────────────────────────────────

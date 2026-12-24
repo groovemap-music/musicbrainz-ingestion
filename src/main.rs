@@ -12,7 +12,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// GrooveMap catalog ingestion for MusicBrainz.
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
+#[clap(author, version, about, long_about = None, after_help = extractor::config::env_help())]
 struct Args {
     /// Force reprocess all files
     #[clap(short, long, env = "FORCE_REPROCESS", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false)]
@@ -52,9 +52,6 @@ async fn main() -> Result<()> {
     // once to whatever MeterProvider is global when they are first touched. Returns None
     // (and logs once) when no OTLP endpoint is configured — never fails startup.
     let meter_provider = telemetry::init_metrics(telemetry::DEFAULT_SERVICE_NAME);
-
-    // Display ASCII art
-    print_ascii_art();
 
     // Load configuration from environment (drop-in replacement for extractor)
     let config = match ExtractorConfig::from_env() {
@@ -165,21 +162,6 @@ async fn apply_failure_cooldown(env_value: Option<&str>, shutdown: &Cancellation
 
 fn startup_banner_message() -> &'static str {
     "🚀 Starting GrooveMap musicbrainz-ingestion"
-}
-
-fn print_ascii_art() {
-    println!("{}", ascii_art());
-}
-
-fn ascii_art() -> &'static str {
-    r#"
-         _        _               _                  _   _
- __ __ _| |_ __ _| |___  __ _ ___(_)_ _  __ _ ___ __| |_(_)___ _ _
-/ _/ _` |  _/ _` | / _ \/ _` |___| | ' \/ _` / -_|_-<  _| / _ \ ' \
-\__\__,_|\__\__,_|_\___/\__, |   |_|_||_\__, \___/__/\__|_\___/_||_|
-                        |___/           |___/
-                          musicbrainz-ingestion
-"#
 }
 
 /// Install SIGTERM/SIGINT handling and return the token they cancel.
