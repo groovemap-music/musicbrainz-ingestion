@@ -1649,3 +1649,39 @@ async fn test_a_failed_run_keeps_the_older_versions() {
 
     assert!(old.is_dir(), "the previous version stays until the new one has finished");
 }
+
+#[test]
+fn processing_order_is_the_fixed_dependency_order_whatever_the_map_order() {
+    let expected = DataType::musicbrainz();
+    // Releases point at release groups, so release groups come first.
+    let pos = |dt: DataType| expected.iter().position(|d| *d == dt).unwrap();
+    assert!(pos(DataType::ReleaseGroups) < pos(DataType::Releases));
+    assert!(pos(DataType::Artists) < pos(DataType::Releases));
+    assert!(pos(DataType::Labels) < pos(DataType::Releases));
+
+    // Every `HashMap` gets its own random hasher seed, so many fresh maps (built in different
+    // insertion orders) exercise many iteration orders.
+    for round in 0..200 {
+        let mut map: HashMap<DataType, PathBuf> = HashMap::new();
+        let mut types = expected.clone();
+        let n = types.len();
+        types.rotate_left(round % n);
+        if round % 2 == 1 {
+            types.reverse();
+        }
+        for dt in types {
+            map.insert(dt, PathBuf::from(format!("{}.jsonl.xz", dt.as_str())));
+        }
+        let order: Vec<DataType> = processing_order(&map).into_iter().map(|(dt, _)| dt).collect();
+        assert_eq!(order, expected);
+    }
+}
+
+#[test]
+fn processing_order_skips_missing_files_and_keeps_the_rest_in_order() {
+    let mut map: HashMap<DataType, PathBuf> = HashMap::new();
+    map.insert(DataType::Releases, PathBuf::from("releases.jsonl.xz"));
+    map.insert(DataType::Artists, PathBuf::from("artists.jsonl.xz"));
+    let order: Vec<DataType> = processing_order(&map).into_iter().map(|(dt, _)| dt).collect();
+    assert_eq!(order, vec![DataType::Artists, DataType::Releases]);
+}
