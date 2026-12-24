@@ -105,8 +105,9 @@ audit: bootstrap
 cyclonedx: bootstrap
     mise exec {{cargo_cyclonedx_tool}} -- cargo cyclonedx --format json
 
+# The version label comes from Cargo.toml; scripts/check_image_build.py rejects a literal default.
 image:
-    docker build --pull --tag musicbrainz-ingestion:local .
+    docker build --pull --build-arg "BUILD_VERSION=$(mise exec -- python scripts/check_image_build.py --cargo-version)" --tag musicbrainz-ingestion:local .
 
 bump-preview:
     mise exec -- python scripts/check_bump_preview.py
