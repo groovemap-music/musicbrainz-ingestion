@@ -1,4 +1,4 @@
-//! Canonical media block (ADR 0007) mapper tests.
+//! Canonical media block ([ADR 0007](https://github.com/groovemap-music/design/blob/main/docs/adr/0007-canonical-media-taxonomy.md)) mapper tests.
 //!
 //! The conformance suite in `fixtures/media/` is vendored verbatim from the design
 //! repository's `taxonomy/media/v1/fixtures/`. Those input/expected pairs are the contract

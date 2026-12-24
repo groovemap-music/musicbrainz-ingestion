@@ -1,4 +1,4 @@
-//! Canonical media block (ADR 0007).
+//! Canonical media block ([ADR 0007](https://github.com/groovemap-music/design/blob/main/docs/adr/0007-canonical-media-taxonomy.md)).
 //!
 //! MusicBrainz describes a release's media as a list of mediums naming a format, plus three
 //! release-level enumerations that live beside them: the release `status`, the `packaging`,
