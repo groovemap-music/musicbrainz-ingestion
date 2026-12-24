@@ -127,7 +127,7 @@ fn extract_entity_rels(relations: &[Value]) -> Vec<Value> {
 /// emitted: raw track listings would blow up payload size for large releases, and
 /// per-track structure is out of scope here. This is a verbatim, additive capture of
 /// what MusicBrainz sent; the canonical mapping onto the project's own taxonomy is the
-/// separate `media` block that [`media::attach_media_block`] computes from it (ADR 0007).
+/// separate `media` block that [`media::attach_media_block`] computes from it ([ADR 0007](https://github.com/groovemap-music/design/blob/main/docs/adr/0007-canonical-media-taxonomy.md)).
 fn extract_media_raw(media: &[Value]) -> Vec<Value> {
     media
         .iter()
@@ -397,7 +397,7 @@ pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessa
         "media_raw": media_raw
     });
 
-    // Releases additionally carry the canonical media block (ADR 0007), computed here —
+    // Releases additionally carry the canonical media block ([ADR 0007](https://github.com/groovemap-music/design/blob/main/docs/adr/0007-canonical-media-taxonomy.md)), computed here —
     // once, at this producer's normalization boundary — from the raw medium list plus the
     // release status, packaging, and release-group types, all of which stay untouched as the
     // provenance record. It is attached before the hash so the hash covers it and consumers

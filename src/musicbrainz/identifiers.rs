@@ -1,4 +1,4 @@
-//! Canonical MusicBrainz release identifiers (ADR 0011).
+//! Canonical MusicBrainz release identifiers ([ADR 0011](https://github.com/groovemap-music/design/blob/main/docs/adr/0011-catalog-identifiers-and-manufacturing-credits.md)).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;

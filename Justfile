@@ -50,6 +50,7 @@ repository-check:
     mise exec -- python scripts/check-repository.py
     mise exec -- python scripts/check_error_logging.py
     mise exec -- python scripts/check_audit_policy.py
+    mise exec -- python scripts/check_doc_references.py
 
 repository-tests:
     PYTHONDONTWRITEBYTECODE=1 mise exec -- python -m unittest discover -s tests -p 'test_*.py'
@@ -58,8 +59,7 @@ build:
     cargo build --release --locked
 
 install-check:
-    test -x target/release/musicbrainz-ingestion
-    install_root="$(mktemp -d)"; trap 'rm -rf "${install_root}"' EXIT; install -m 0755 target/release/musicbrainz-ingestion "${install_root}/musicbrainz-ingestion"; "${install_root}/musicbrainz-ingestion" --help >/dev/null
+    bin="$(mise exec -- python scripts/release_binary.py)"; test -x "${bin}"; install_root="$(mktemp -d)"; trap 'rm -rf "${install_root}"' EXIT; install -m 0755 "${bin}" "${install_root}/musicbrainz-ingestion"; "${install_root}/musicbrainz-ingestion" --help >/dev/null
 
 build-check:
     cargo check --all-targets --all-features --locked

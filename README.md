@@ -167,7 +167,7 @@ context is independent of `OTEL_RESOURCE_ATTRIBUTES`, and `LOG_LEVEL` filtering 
 The extractor pushes OpenTelemetry metrics **and traces** over **OTLP/HTTP-protobuf** to
 the collector. There is no gRPC transport and no Prometheus scrape endpoint, and the JSON
 `/health`, `/metrics`, `/ready`, and `/trigger` endpoints are unchanged — they remain part
-of the ADR-0005 HTTP contract. Only standard OTEL environment variables are read; there are
+of the [ADR 0005](https://github.com/groovemap-music/design/blob/main/docs/adr/0005-source-owned-catalog-ingestion.md) HTTP contract. Only standard OTEL environment variables are read; there are
 no GrooveMap-specific telemetry variables.
 
 | Variable | Effect |

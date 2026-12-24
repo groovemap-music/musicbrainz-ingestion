@@ -10,7 +10,7 @@
 //! * Transport is **OTLP over HTTP/protobuf** to `OTEL_EXPORTER_OTLP_ENDPOINT`, for metrics
 //!   and traces alike (`http://otel-collector:4318`). No gRPC, no Prometheus scrape
 //!   endpoint. The existing JSON `/health`, `/metrics`, `/ready`, `/trigger` endpoints are
-//!   part of the ADR-0005 HTTP contract and are untouched by this module.
+//!   part of the [ADR 0005](https://github.com/groovemap-music/design/blob/main/docs/adr/0005-source-owned-catalog-ingestion.md) HTTP contract and are untouched by this module.
 //! * Only **standard OTEL environment variables** are read, and all of them are read by the
 //!   SDK itself: `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`,
 //!   `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_METRICS_EXPORTER`,
