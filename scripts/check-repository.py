@@ -11,6 +11,8 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import check_image_build
+
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
@@ -273,5 +275,12 @@ for unsafe_recipe in ("audit", "image", "release-dry-run", "history-rehearsal"):
     require(unsafe_recipe not in check_dependencies.group(1).split(), f"check must not include {unsafe_recipe}")
 rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
 require("llvm-tools-preview" in rust_toolchain, "the pinned Rust toolchain must install coverage support noninteractively")
+
+# The image builder compiles with rust-toolchain.toml's exact channel (by digest), and its version
+# label comes from Cargo.toml. See scripts/check_image_build.py.
+image_build_problems = check_image_build.violations(
+    (ROOT / "Dockerfile").read_text(encoding="utf-8"), rust_toolchain, justfile
+)
+require(not image_build_problems, "image build: " + "; ".join(image_build_problems))
 
 print("repository boundary and metadata checks passed")
