@@ -213,7 +213,7 @@ async fn process_run(
     // channel until the process exits, and the loop opens a new one on every check.
     let outcome = run_with_connection(&config, &state, &shutdown, force_reprocess, &mq, extraction_started_at, forced_marker_saved).await;
     if let Err(e) = mq.close().await {
-        warn!("⚠️ Failed to close the MusicBrainz message queue connection: {}", e);
+        warn!("⚠️ Failed to close the MusicBrainz message queue connection: {:#}", e);
     }
     outcome
 }
@@ -531,13 +531,13 @@ async fn run_with_connection(
         let parse_summary = match parser_handle.await {
             Ok(Ok(summary)) => summary,
             Ok(Err(e)) => {
-                error!("❌ MusicBrainz parser failed for {}: {}", data_type, e);
+                error!("❌ MusicBrainz parser failed for {}: {:#}", data_type, e);
                 file_success = false;
                 read_error = Some(format!("{e:#}"));
                 ParseSummary::default()
             }
             Err(e) => {
-                error!("❌ MusicBrainz parser task panicked for {}: {}", data_type, e);
+                error!("❌ MusicBrainz parser task panicked for {}: {:#}", data_type, e);
                 file_success = false;
                 ParseSummary::default()
             }
@@ -548,11 +548,11 @@ async fn run_with_connection(
         match batcher_handle.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                error!("❌ MusicBrainz batcher failed for {}: {}", data_type, e);
+                error!("❌ MusicBrainz batcher failed for {}: {:#}", data_type, e);
                 file_success = false;
             }
             Err(e) => {
-                error!("❌ MusicBrainz batcher task panicked for {}: {}", data_type, e);
+                error!("❌ MusicBrainz batcher task panicked for {}: {:#}", data_type, e);
                 file_success = false;
             }
         }
@@ -560,11 +560,11 @@ async fn run_with_connection(
         match publisher_handle.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                error!("❌ MusicBrainz publisher failed for {}: {}", data_type, e);
+                error!("❌ MusicBrainz publisher failed for {}: {:#}", data_type, e);
                 file_success = false;
             }
             Err(e) => {
-                error!("❌ MusicBrainz publisher task panicked for {}: {}", data_type, e);
+                error!("❌ MusicBrainz publisher task panicked for {}: {:#}", data_type, e);
                 file_success = false;
             }
         }
@@ -650,7 +650,7 @@ async fn run_with_connection(
         if file_success
             && let Err(e) = mq.send_file_complete(*data_type, file_name, total_count, skipped_lines).instrument(extract_span.clone()).await
         {
-            error!("❌ Failed to send file_complete for {}: {}", data_type, e);
+            error!("❌ Failed to send file_complete for {}: {:#}", data_type, e);
             file_success = false;
             success = false;
         }
@@ -715,7 +715,7 @@ async fn run_with_connection(
         let mb_types = DataType::musicbrainz();
         let announced = CompletedCounts { version: version.clone(), completed_at: chrono::Utc::now(), record_counts: record_counts.clone() };
         if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, skipped_line_counts, &mb_types).await {
-            error!("❌ Failed to send extraction_complete: {}", e);
+            error!("❌ Failed to send extraction_complete: {:#}", e);
             success = false;
         } else if let Err(e) = announced.save(&config.musicbrainz_root).await {
             // The next version is held to these counts. Leave this one unfinished so the next
@@ -741,7 +741,7 @@ async fn run_with_connection(
             let root = config.musicbrainz_root.clone();
             let (current, keep) = (version.clone(), config.keep_versions);
             if let Err(e) = tokio::task::spawn_blocking(move || downloader::prune_old_versions(&root, &current, keep)).await {
-                warn!("⚠️ Pruning old MusicBrainz dump versions failed: {e}");
+                warn!("⚠️ Pruning old MusicBrainz dump versions failed: {e:#}");
             }
         } else {
             sm.save(&marker_path).await?;

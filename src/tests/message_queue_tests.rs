@@ -437,3 +437,50 @@ fn test_message_properties_carry_the_trace_context() {
     assert_eq!(properties.delivery_mode(), &Some(2));
     assert_eq!(properties.content_type().as_ref().expect("content_type").as_str(), "application/json");
 }
+
+/// A `tracing` writer that collects every formatted event, so a test can read the log line a
+/// caller would see.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A refused connection must be logged with its cause ("refused"), not only the outermost
+/// context ("Failed to establish AMQP connection"), and never with the URL's password.
+#[tokio::test(start_paused = true)]
+async fn test_refused_amqp_connection_logs_its_cause_without_the_password() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let url = format!("amqp://user:s3cr3t-pass@127.0.0.1:{port}/");
+    let err = match MessageQueue::new(&url, 2, "groovemap-musicbrainz").await {
+        Ok(_) => panic!("nothing listens on port {port}"),
+        Err(err) => err,
+    };
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("Failed to connect to AMQP (attempt 1/2)"), "the retry warning is logged: {text}");
+    assert!(text.to_lowercase().contains("refused"), "the log names the cause: {text}");
+    assert!(!text.contains("s3cr3t-pass"), "the password must never be logged: {text}");
+    assert!(!format!("{err:#}").contains("s3cr3t-pass"), "the returned error must not carry the password: {err:#}");
+}

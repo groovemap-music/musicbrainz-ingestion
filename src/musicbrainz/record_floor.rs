@@ -76,7 +76,7 @@ impl CompletedCounts {
         if let Ok(dir) = fs::File::open(musicbrainz_root).await
             && let Err(e) = dir.sync_all().await
         {
-            debug!("⚠️ Could not fsync {}: {}", musicbrainz_root.display(), e);
+            debug!("⚠️ Could not fsync {}: {:#}", musicbrainz_root.display(), e);
         }
         Ok(())
     }

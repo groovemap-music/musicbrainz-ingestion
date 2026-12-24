@@ -133,7 +133,7 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
                     let mut marker = state_marker.lock().await;
                     marker.update_file_progress(&file_name, total_records, total_records, total_batches);
                     if let Err(e) = marker.save(&marker_path).await {
-                        warn!("⚠️ Failed to save state marker progress: {}", e);
+                        warn!("⚠️ Failed to save state marker progress: {:#}", e);
                     } else {
                         debug!("💾 Saved state marker progress: {} records, {} batches for {}", total_records, total_batches, file_name);
                     }
@@ -167,7 +167,7 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
         let mut marker = state_marker.lock().await;
         marker.update_file_progress(&file_name, total_records, total_records, total_batches);
         if let Err(e) = marker.save(&marker_path).await {
-            warn!("⚠️ Failed to save final state marker progress: {}", e);
+            warn!("⚠️ Failed to save final state marker progress: {:#}", e);
         }
     }
 
@@ -187,7 +187,7 @@ pub async fn message_publisher(
                 debug!("✅ Published batch to AMQP");
             }
             Err(e) => {
-                error!("❌ Failed to publish batch: {}", e);
+                error!("❌ Failed to publish batch: {:#}", e);
                 telemetry::record_error(telemetry::Stage::Publish);
                 let mut s = state.write().await;
                 s.error_count += 1;

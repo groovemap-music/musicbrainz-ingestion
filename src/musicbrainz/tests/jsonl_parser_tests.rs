@@ -1225,3 +1225,31 @@ fn test_parse_mb_jsonl_file_truncated_xz_is_fatal_not_busyloop() {
         Err(_) => panic!("parse_mb_jsonl_file busy-looped on a truncated xz stream (never returned)"),
     }
 }
+
+#[test]
+fn test_parse_mb_jsonl_file_truncated_xz_error_chain_names_the_decoder_error() {
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+    use tokio::sync::mpsc;
+    use xz2::write::XzEncoder;
+
+    let line = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","sort-name":"Artist, Good","type":"Person","gender":null,"life-span":{"begin":null,"end":null,"ended":false},"area":null,"begin-area":null,"end-area":null,"disambiguation":"","aliases":[],"tags":[],"relations":[]}"#;
+    let content = format!("{line}\n").repeat(2000);
+    let mut encoder = XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let mut temp_file = NamedTempFile::new().unwrap();
+    temp_file.write_all(&compressed[..compressed.len() / 2]).unwrap();
+    temp_file.flush().unwrap();
+
+    let (sender, _receiver) = mpsc::channel(4096);
+    let err = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION)
+        .expect_err("a truncated xz stream cannot be read to the end");
+
+    // `{}` shows only the outermost context; the logs print `{:#}`, which must reach the decoder.
+    assert_eq!(err.to_string(), format!("Failed to read line while parsing MusicBrainz JSONL from {:?}", temp_file.path()));
+    let chain = format!("{err:#}");
+    assert!(chain.len() > err.to_string().len(), "the alternate format appends the cause: {chain}");
+    assert!(chain.ends_with("premature eof"), "the decoder error is the last link of the chain: {chain}");
+}
