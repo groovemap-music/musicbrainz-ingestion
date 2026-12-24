@@ -568,7 +568,8 @@ pub struct ParseSummary {
 ///
 /// Every message is stamped with `dump_version`, the version of the dump `path` belongs to.
 ///
-/// Sends each successfully parsed [`DataMessage`] through `sender`.
+/// Sends each successfully parsed [`DataMessage`] through `sender`, and logs a progress line at
+/// `info` every `progress_interval` records (`PROGRESS_LOG_INTERVAL`).
 ///
 /// A non-empty line that does not parse into a record (invalid JSON, or JSON that is not an object
 /// with a string MBID `id`) is skipped, not fatal, and is **counted**:
@@ -582,7 +583,11 @@ pub fn parse_mb_jsonl_file(
     sender: mpsc::Sender<DataMessage>,
     discogs_map: Option<&HashMap<String, i64>>,
     dump_version: &str,
+    progress_interval: u64,
 ) -> Result<ParseSummary> {
+    // A zero interval would make `is_multiple_of` true only for 0; the config validates > 0,
+    // and this keeps a direct caller from silencing the log or dividing by zero.
+    let progress_interval = progress_interval.max(1);
     let reader = open_jsonl_reader(path, Some(data_type.as_str())).context(format!("Failed to open JSONL file: {:?}", path))?;
 
     let parse_fn: fn(&str, &str) -> Result<DataMessage> = match data_type {
@@ -626,7 +631,7 @@ pub fn parse_mb_jsonl_file(
                     break;
                 }
                 summary.records += 1;
-                if summary.records.is_multiple_of(100_000) {
+                if summary.records.is_multiple_of(progress_interval) {
                     info!("🔄 Parsed {} {} MusicBrainz records", summary.records, data_type);
                 }
             }

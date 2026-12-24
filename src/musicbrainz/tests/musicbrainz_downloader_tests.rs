@@ -1399,9 +1399,16 @@ fn parse_count(path: &Path) -> u64 {
         }
         n
     });
-    let count = crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(path, crate::types::DataType::Artists, sender, None, "20260101-000000")
-        .unwrap()
-        .records;
+    let count = crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(
+        path,
+        crate::types::DataType::Artists,
+        sender,
+        None,
+        "20260101-000000",
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(drain.join().unwrap(), count);
     count
 }
@@ -1416,6 +1423,9 @@ fn xz_thread_count_defaults_capped_and_env_overrides() {
     // Invalid or zero overrides fall back to the capped default.
     assert_eq!(resolve_xz_threads(Some("0"), 14), 6);
     assert_eq!(resolve_xz_threads(Some("many"), 14), 6);
+    assert_eq!(resolve_xz_threads(Some("64"), 14), 64);
+    assert_eq!(resolve_xz_threads(Some("65"), 14), 6);
+    assert_eq!(resolve_xz_threads(Some("600"), 4), 4);
 }
 
 #[test]

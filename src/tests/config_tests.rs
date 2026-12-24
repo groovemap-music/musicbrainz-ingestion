@@ -8,19 +8,13 @@ fn test_default_config() {
     assert_eq!(config.periodic_check_days, 15);
     assert_eq!(config.batch_size, 100);
     assert_eq!(config.queue_size, 5000);
-    assert_eq!(config.progress_log_interval, 1000);
+    assert_eq!(config.progress_log_interval, 100_000);
     assert_eq!(config.state_save_interval, 5000);
     assert_eq!(config.health_port, 8000);
     assert_eq!(config.health_bind, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     assert_eq!(config.trigger_token, None);
     assert_eq!(config.amqp_connection, "amqp://groovemap:groovemap@localhost:5672/%2F");
     assert_eq!(config.musicbrainz_root, PathBuf::from("/musicbrainz-data"));
-}
-
-#[test]
-fn test_default_max_workers() {
-    let config = ExtractorConfig::default();
-    assert_eq!(config.max_workers, num_cpus::get());
 }
 
 #[test]
@@ -72,7 +66,6 @@ fn test_from_env_with_all_settings() {
         env::remove_var("MUSICBRAINZ_ROOT");
         env::remove_var("PERIODIC_CHECK_DAYS");
         env::remove_var("BATCH_SIZE");
-        env::remove_var("MAX_WORKERS");
     }
 
     let config = ExtractorConfig::from_env().unwrap();
@@ -82,14 +75,12 @@ fn test_from_env_with_all_settings() {
         env::set_var("MUSICBRAINZ_ROOT", "/custom/path");
         env::set_var("PERIODIC_CHECK_DAYS", "30");
         env::set_var("BATCH_SIZE", "200");
-        env::set_var("MAX_WORKERS", "8");
     }
 
     let config2 = ExtractorConfig::from_env().unwrap();
     assert_eq!(config2.musicbrainz_root, PathBuf::from("/custom/path"));
     assert_eq!(config2.periodic_check_days, 30);
     assert_eq!(config2.batch_size, 200);
-    assert_eq!(config2.max_workers, 8);
 
     unsafe {
         env::remove_var("RABBITMQ_USERNAME");
@@ -97,7 +88,6 @@ fn test_from_env_with_all_settings() {
         env::remove_var("MUSICBRAINZ_ROOT");
         env::remove_var("PERIODIC_CHECK_DAYS");
         env::remove_var("BATCH_SIZE");
-        env::remove_var("MAX_WORKERS");
     }
 }
 
@@ -136,21 +126,13 @@ fn test_from_env_invalid_batch_size() {
 }
 
 #[test]
-fn test_from_env_invalid_max_workers() {
-    // Test parse logic directly since env vars have race conditions
-    let invalid_str = "invalid";
-    let result = invalid_str.parse::<usize>().unwrap_or_else(|_| num_cpus::get());
-    assert_eq!(result, num_cpus::get()); // Should use default
-}
-
-#[test]
 #[serial]
 fn test_from_env_fixed_values() {
     let config = ExtractorConfig::from_env().unwrap();
 
     // These should always be fixed for drop-in compatibility
     assert_eq!(config.queue_size, 5000);
-    assert_eq!(config.progress_log_interval, 1000);
+    assert_eq!(config.progress_log_interval, 100_000);
     assert_eq!(config.state_save_interval, 5000);
     assert_eq!(config.health_port, 8000);
 }
@@ -371,4 +353,35 @@ fn test_keep_versions_defaults_to_one_and_ignores_bad_values() {
     unsafe {
         env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
     }
+}
+
+#[test]
+fn test_progress_log_interval_resolution() {
+    assert_eq!(resolve_progress_log_interval(None), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("250")), 250);
+    assert_eq!(resolve_progress_log_interval(Some(" 7 ")), 7);
+    // 0, negatives and junk are not valid intervals: default, not 1 and not a silent change.
+    assert_eq!(resolve_progress_log_interval(Some("0")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("-5")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("often")), 100_000);
+}
+
+#[test]
+#[serial]
+fn test_from_env_reads_progress_log_interval() {
+    unsafe {
+        env::set_var("PROGRESS_LOG_INTERVAL", "42");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    unsafe {
+        env::remove_var("PROGRESS_LOG_INTERVAL");
+    }
+    assert_eq!(config.progress_log_interval, 42);
+}
+
+#[test]
+fn test_max_workers_is_not_a_documented_setting() {
+    assert!(ENV_SETTINGS.iter().all(|s| s.name != "MAX_WORKERS"));
+    assert!(!include_str!("../../README.md").contains("`MAX_WORKERS` |"));
 }

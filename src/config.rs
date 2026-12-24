@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
+use tracing::warn;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 
@@ -52,10 +53,9 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     setting("HEALTH_PORT", "8000", "Port of the HTTP control server."),
     setting("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
     setting("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
-    setting("MAX_WORKERS", "CPU count", "Worker threads."),
     setting("BATCH_SIZE", "100", "Records per AMQP batch."),
     setting("QUEUE_SIZE", "5000", "Internal queue size."),
-    setting("PROGRESS_LOG_INTERVAL", "1000", "Records between progress log lines."),
+    setting("PROGRESS_LOG_INTERVAL", "100000", "Records between progress log lines while parsing a dump file (a positive integer)."),
     setting("STATE_SAVE_INTERVAL", "5000", "Records between state-marker checkpoints."),
     setting("MUSICBRAINZ_MAX_SKIPPED_LINES", "0", "Unparsable lines a dump file may have and still count as extracted."),
     setting(
@@ -64,7 +64,11 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
         "Percent an entity type's record count may fall below the last completed version's (at most 100).",
     ),
     setting("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "unset", "One dump version whose low record counts the operator accepts."),
-    setting("MUSICBRAINZ_XZ_THREADS", "min(CPU count, 6)", "Threads for the xz re-encode of a dump file."),
+    setting(
+        "MUSICBRAINZ_XZ_THREADS",
+        "min(CPU count, 6)",
+        "Threads for the xz re-encode of a dump file, 1 to 64; anything else is ignored with a warning.",
+    ),
     setting("LOG_LEVEL", "INFO", "DEBUG, INFO, WARNING (or WARN), ERROR or CRITICAL, case-insensitive."),
     setting("FAILURE_COOLDOWN_SECS", "600", "Seconds to sleep before exiting after a failed run; 0 disables."),
     setting("ENVIRONMENT", "unset", "Value of the `environment` field of every log line."),
@@ -101,7 +105,6 @@ pub struct ExtractorConfig {
     /// The bearer token `POST /trigger` requires (`TRIGGER_TOKEN` or `TRIGGER_TOKEN_FILE`).
     /// Unset, `/trigger` is disabled.
     pub trigger_token: Option<String>,
-    pub max_workers: usize,
     pub batch_size: usize,
     pub queue_size: usize,
     pub progress_log_interval: usize,
@@ -134,6 +137,23 @@ pub struct ExtractorConfig {
     pub retry_delays: Vec<Duration>,
 }
 
+/// Records between progress log lines while a dump file is parsed.
+pub const DEFAULT_PROGRESS_LOG_INTERVAL: usize = 100_000;
+
+/// Resolve `PROGRESS_LOG_INTERVAL`: a positive integer, else the default with a warning.
+pub(crate) fn resolve_progress_log_interval(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_PROGRESS_LOG_INTERVAL,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!("⚠️ PROGRESS_LOG_INTERVAL={v:?} is not a positive integer; using {DEFAULT_PROGRESS_LOG_INTERVAL}");
+                DEFAULT_PROGRESS_LOG_INTERVAL
+            }
+        },
+    }
+}
+
 impl Default for ExtractorConfig {
     fn default() -> Self {
         Self {
@@ -142,10 +162,9 @@ impl Default for ExtractorConfig {
             health_port: 8000,
             health_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             trigger_token: None,
-            max_workers: num_cpus::get(),
             batch_size: 100,
             queue_size: 5000,
-            progress_log_interval: 1000,
+            progress_log_interval: DEFAULT_PROGRESS_LOG_INTERVAL,
             state_save_interval: 5000,
             musicbrainz_root: PathBuf::from("/musicbrainz-data"),
             musicbrainz_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
@@ -204,11 +223,11 @@ impl ExtractorConfig {
 
         let periodic_check_days = std::env::var("PERIODIC_CHECK_DAYS").unwrap_or_else(|_| "15".to_string()).parse::<u64>().unwrap_or(15).max(1);
 
-        let max_workers = std::env::var("MAX_WORKERS")
-            .unwrap_or_else(|_| num_cpus::get().to_string())
-            .parse::<usize>()
-            .unwrap_or_else(|_| num_cpus::get())
-            .max(1);
+        // MAX_WORKERS was parsed but never used: the extractor handles one file at a time, each
+        // through a fixed parser -> batcher -> publisher pipeline, so there is nothing to bound.
+        if std::env::var_os("MAX_WORKERS").is_some() {
+            warn!("⚠️ MAX_WORKERS is set but is no longer a setting; it is ignored. Remove it from the environment.");
+        }
 
         let batch_size = std::env::var("BATCH_SIZE").unwrap_or_else(|_| "100".to_string()).parse::<usize>().unwrap_or(100).max(1);
 
@@ -247,8 +266,7 @@ impl ExtractorConfig {
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let trigger_token = Some(read_secret("TRIGGER_TOKEN", "")?).filter(|t| !t.is_empty());
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
-        let progress_log_interval =
-            std::env::var("PROGRESS_LOG_INTERVAL").unwrap_or_else(|_| "1000".to_string()).parse::<usize>().unwrap_or(1000).max(1);
+        let progress_log_interval = resolve_progress_log_interval(std::env::var("PROGRESS_LOG_INTERVAL").ok().as_deref());
         let state_save_interval = std::env::var("STATE_SAVE_INTERVAL").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
 
         Ok(Self {
@@ -257,7 +275,6 @@ impl ExtractorConfig {
             health_port,
             health_bind,
             trigger_token,
-            max_workers,
             batch_size,
             queue_size,
             progress_log_interval,

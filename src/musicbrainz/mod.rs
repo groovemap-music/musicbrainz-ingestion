@@ -498,9 +498,10 @@ async fn run_with_connection(
         // not carry the current span across the thread boundary any more than `spawn` does.
         let parse_span = extract_span.in_scope(telemetry::parse_span);
         let parser_version = version.clone();
+        let progress_interval = config.progress_log_interval as u64;
         let parser_handle = tokio::task::spawn_blocking(move || {
             let _entered = parse_span.enter();
-            parse_mb_jsonl_file(&parser_path, parser_dt, parse_sender, parser_map.as_ref(), &parser_version)
+            parse_mb_jsonl_file(&parser_path, parser_dt, parse_sender, parser_map.as_ref(), &parser_version, progress_interval)
         });
 
         // Spawn batcher — share the same state_marker Arc across all iterations
