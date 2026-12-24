@@ -782,3 +782,62 @@ fn test_summary_with_legacy_masters_key_still_loads() {
     assert_eq!(summary.files_by_type.len(), 3);
     assert_eq!(summary.files_by_type["artists"], PhaseStatus::Completed);
 }
+
+/// The batcher records what was read and the publisher what was confirmed; neither overwrites
+/// the other, and completing a file never fills `messages_published` in from the record count.
+#[test]
+fn test_records_and_confirmed_messages_are_recorded_separately() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("release.jsonl.xz");
+
+    marker.update_file_records("release.jsonl.xz", 5);
+    marker.record_published("release.jsonl.xz", 2, 1);
+    marker.update_file_records("release.jsonl.xz", 5);
+
+    let file = &marker.processing_phase.progress_by_file["release.jsonl.xz"];
+    assert_eq!((file.records_extracted, file.messages_published, file.batches_sent), (5, 2, 1));
+    assert_eq!(marker.processing_phase.records_extracted, 5);
+    assert_eq!(marker.publishing_phase.messages_published, 2);
+    assert_eq!(marker.publishing_phase.batches_sent, 1);
+    assert_eq!(marker.publishing_phase.status, PhaseStatus::InProgress);
+
+    let mut unconfirmed = StateMarker::new("20260101".to_string());
+    unconfirmed.start_file_processing("label.jsonl.xz");
+    unconfirmed.complete_file_processing("label.jsonl.xz", 7);
+    assert_eq!(unconfirmed.processing_phase.progress_by_file["label.jsonl.xz"].messages_published, 0, "nothing was confirmed");
+}
+
+#[test]
+fn test_a_failed_file_is_marked_failed_and_stays_pending() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("release.jsonl.xz");
+    marker.record_processing_error("release.jsonl.xz: reading the file failed".to_string());
+
+    marker.fail_file_processing("release.jsonl.xz");
+
+    assert_eq!(marker.processing_phase.progress_by_file["release.jsonl.xz"].status, PhaseStatus::Failed);
+    assert_eq!(marker.summary.files_by_type["releases"], PhaseStatus::Failed);
+    assert_eq!(marker.processing_phase.errors, vec!["release.jsonl.xz: reading the file failed".to_string()]);
+    assert_eq!(marker.pending_files(&["release.jsonl.xz".to_string()]), vec!["release.jsonl.xz".to_string()]);
+}
+
+/// Every phase's `errors` keeps the newest `MAX_PHASE_ERRORS` messages, oldest dropped first.
+#[test]
+fn test_phase_errors_are_bounded_to_the_most_recent() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    for n in 0..MAX_PHASE_ERRORS + 5 {
+        marker.record_processing_error(format!("processing {n}"));
+        marker.record_publishing_error(format!("publishing {n}"));
+        marker.fail_download(format!("download {n}"));
+    }
+
+    for (errors, what) in [
+        (&marker.processing_phase.errors, "processing"),
+        (&marker.publishing_phase.errors, "publishing"),
+        (&marker.download_phase.errors, "download"),
+    ] {
+        assert_eq!(errors.len(), MAX_PHASE_ERRORS, "{what}");
+        assert_eq!(errors.first(), Some(&format!("{what} 5")));
+        assert_eq!(errors.last(), Some(&format!("{what} {}", MAX_PHASE_ERRORS + 4)));
+    }
+}

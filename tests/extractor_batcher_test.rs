@@ -177,13 +177,14 @@ async fn test_message_batcher_saves_final_state_marker() {
     assert!(file_progress.is_some(), "State marker should have progress for the file");
     let progress = file_progress.unwrap();
     assert_eq!(progress.records_extracted, 5, "Should track all 5 records");
-    assert_eq!(progress.messages_published, 5, "messages_published should match records");
+    // Only the publisher knows what the broker confirmed; batching a record publishes nothing.
+    assert_eq!(progress.messages_published, 0, "the batcher must not count unconfirmed messages as published");
 }
 
 #[tokio::test]
 async fn test_message_batcher_final_batch_increments_total_batches() {
-    // Verifies that when the channel closes with a partial batch,
-    // total_batches is incremented (line 407) and reflected in the state marker.
+    // Verifies that when the channel closes with a partial batch, it is flushed, and that the
+    // state marker's batches_sent is left to the publisher, which counts confirmed batches.
     let temp_dir = TempDir::new().unwrap();
     let marker_path = temp_dir.path().join("test_batch_count.json");
 
@@ -230,10 +231,11 @@ async fn test_message_batcher_final_batch_increments_total_batches() {
 
     assert_eq!(batch_count, 1, "Should have exactly 1 partial batch");
 
-    // Verify the state marker records the correct batch count
+    // The marker records the records read, and no batch as sent: none was confirmed.
     let loaded = StateMarker::load(&marker_path).await.unwrap().unwrap();
     let progress = loaded.processing_phase.progress_by_file.get("artist.jsonl.xz").unwrap();
-    assert_eq!(progress.batches_sent, 1, "State marker should reflect 1 batch from final flush");
+    assert_eq!(progress.records_extracted, 3);
+    assert_eq!(progress.batches_sent, 0, "batches_sent counts only batches the broker confirmed");
 }
 
 #[tokio::test]

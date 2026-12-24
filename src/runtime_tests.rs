@@ -780,3 +780,17 @@ fn test_extraction_status_as_str_all_variants() {
     assert_eq!(ExtractionStatus::Waiting.as_str(), "waiting");
     assert_eq!(ExtractionStatus::Failed.as_str(), "failed");
 }
+
+/// Every recorded error is counted; only the newest `MAX_PHASE_ERRORS` messages are kept.
+#[test]
+fn test_record_error_counts_every_error_and_keeps_the_newest_messages() {
+    let mut state = ExtractorState::default();
+    for n in 0..MAX_PHASE_ERRORS + 3 {
+        state.record_error(format!("error {n}"));
+    }
+
+    assert_eq!(state.error_count, (MAX_PHASE_ERRORS + 3) as u64);
+    assert_eq!(state.recent_errors.len(), MAX_PHASE_ERRORS);
+    assert_eq!(state.recent_errors.front(), Some(&"error 3".to_string()));
+    assert_eq!(state.recent_errors.back(), Some(&format!("error {}", MAX_PHASE_ERRORS + 2)));
+}

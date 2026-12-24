@@ -51,6 +51,21 @@ async fn test_health_handler_default_state() {
     assert!(value["last_extraction_time"]["artists"].is_null());
 }
 
+/// `/health` reports the run's error count and its newest error messages.
+#[tokio::test]
+async fn test_health_reports_error_count_and_recent_errors() {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+    let (_, json) = health_handler(State((state.clone(), trigger.clone()))).await;
+    assert_eq!(json.0["error_count"], 0);
+    assert_eq!(json.0["errors"], serde_json::json!([]));
+
+    state.write().await.record_error("release.jsonl.xz: reading the file failed".to_string());
+    let (_, json) = health_handler(State((state, trigger))).await;
+    assert_eq!(json.0["error_count"], 1);
+    assert_eq!(json.0["errors"], serde_json::json!(["release.jsonl.xz: reading the file failed"]));
+}
+
 #[tokio::test]
 async fn test_health_handler_with_progress() {
     let state = Arc::new(RwLock::new(ExtractorState::default()));

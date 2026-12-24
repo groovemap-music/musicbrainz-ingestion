@@ -142,6 +142,23 @@ the count and those line numbers. The count is also reported:
 - in `file_complete` as `skipped_lines`, and in `extraction_complete` as
   `skipped_line_counts` per entity, beside `total_processed` and `record_counts`.
 
+## Published counts and errors
+
+A message counts as published only when the broker confirms it: acked and routed. A nacked,
+returned or timed-out message is not counted, and neither is anything after it in its batch,
+which is not sent. Per file the [state marker](state-marker-system.md) keeps
+`records_extracted` (records read), `messages_published` (messages confirmed) and
+`batches_sent` (batches confirmed in full). A file is completed only when every record it read
+was confirmed; a file that fails is marked `failed` with both counts, and the log says
+`extraction failed: <confirmed> of <read> records published`.
+
+Each error of a run (a file that cannot be read, a failed batcher or publish, an unconfirmed
+`file_complete` or `extraction_complete`, a file or version refused by a limit) raises
+`error_count` on `/health` and `/metrics` and is kept, newest 20, in `/health`'s `errors`. The
+marker keeps the newest 20 causes per phase across the runs of a version: publish failures in
+`publishing_phase.errors`, the rest in `processing_phase.errors`, download failures in
+`download_phase.errors`.
+
 A file with more skipped lines than `MUSICBRAINZ_MAX_SKIPPED_LINES` (default `0`) fails. It
 publishes no `file_complete`, is not marked completed, records the reason in
 `processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
@@ -191,8 +208,9 @@ floor](#record-count-floor).
 The process listens on `HEALTH_BIND` (default loopback; `0.0.0.0` in the image) and `HEALTH_PORT`
 (default `8000`). It answers no cross-origin (CORS) requests. It exposes:
 
-- `GET /health` for lifecycle status, per-entity progress, and skipped lines;
-- `GET /metrics` for the legacy JSON counters;
+- `GET /health` for lifecycle status, per-entity progress, skipped lines, and the run's
+  errors (`error_count` and `errors`, its newest 20 messages);
+- `GET /metrics` for the legacy JSON counters, `error_count` among them;
 - `GET /ready` for readiness;
 - `POST /trigger` with optional `{"force_reprocess": true}` to request a run. It needs
   `Authorization: Bearer <TRIGGER_TOKEN>` (401 without it) and answers 503 while no

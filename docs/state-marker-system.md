@@ -28,7 +28,7 @@ Every run first lets the downloader fetch any entity file that is missing from t
 directory, then records the files it wrote in `download_phase`. A run that reads files
 verifies them before reading (see below). A skipped run reads nothing and verifies nothing.
 
-Resume is file-granular. An `in_progress` file is republished from record one; periodic
+Resume is file-granular. An `in_progress` or `failed` file is republished from record one; periodic
 counts are operational checkpoints, not parser offsets. See [Periodic state-marker
 checkpoints](state-marker-periodic-updates.md).
 
