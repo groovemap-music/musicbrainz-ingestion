@@ -1703,3 +1703,28 @@ async fn test_download_latest_fails_when_no_version_is_complete() {
     assert!(err.contains("No complete MusicBrainz dump version"), "{err}");
     assert!(err.contains("20260105-000001") && err.contains("20260101-000001"), "every skipped version is named: {err}");
 }
+
+#[tokio::test]
+async fn test_download_latest_server_error_on_newest_does_not_fall_back() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(503).expect_at_least(1).create_async().await;
+    // The older version is complete: reaching it would be the bug.
+    let older = server.mock("GET", "/20260101-000001/SHA256SUMS").with_status(200).expect(0).create_async().await;
+
+    let cfg = PoliteConfig {
+        min_gap: std::time::Duration::from_millis(1),
+        max_retry_after: std::time::Duration::from_millis(1),
+        max_throttle_retries: 1,
+        request_timeout: std::time::Duration::from_secs(5),
+        read_timeout: std::time::Duration::from_secs(5),
+    };
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).with_polite_config(cfg).download_latest().await;
+
+    assert!(result.is_err(), "a 503 on the newest SHA256SUMS says nothing about the version and must fail the run");
+    older.assert_async().await;
+    assert!(!dir.path().join("20260101-000001").exists());
+}

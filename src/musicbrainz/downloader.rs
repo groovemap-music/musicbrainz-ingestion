@@ -336,6 +336,14 @@ impl MbDownloader {
         Self { output_directory, base_url, client, shutdown: CancellationToken::new() }
     }
 
+    /// Replace the HTTP client's pacing and retry policy. Tests use it to make the throttle
+    /// retries (429/503, up to 30 minutes each by default) take milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_polite_config(mut self, cfg: PoliteConfig) -> Self {
+        self.client = PoliteClient::new(cfg).expect("polite HTTP client init failed");
+        self
+    }
+
     /// Stop the download as soon as `shutdown` is cancelled: between body chunks, and during
     /// any request, rate-limit wait or retry backoff. The download then fails with
     /// [`DownloadInterrupted`]. Without this a SIGTERM waits out a multi-hour download.
