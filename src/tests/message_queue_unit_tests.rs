@@ -8,7 +8,6 @@ fn create_test_data_message(id: &str) -> DataMessage {
         sha256: format!("sha_{}", id),
         data: json!({"name": format!("Test {}", id)}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     }
 }
 
@@ -89,8 +88,7 @@ fn test_message_file_complete_variant_round_trip() {
 
 #[test]
 fn test_data_message_with_empty_data() {
-    let msg =
-        DataMessage { id: "empty".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string(), raw_xml: None };
+    let msg = DataMessage { id: "empty".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     assert!(serialized.contains("\"id\":\"empty\""));
@@ -108,7 +106,6 @@ fn test_data_message_with_nested_data() {
             }
         }),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();
@@ -179,8 +176,7 @@ fn test_large_data_message() {
         }
     });
 
-    let msg =
-        DataMessage { id: "large".to_string(), sha256: "hash".to_string(), data: large_data, dump_version: "20260101".to_string(), raw_xml: None };
+    let msg = DataMessage { id: "large".to_string(), sha256: "hash".to_string(), data: large_data, dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     assert!(serialized.len() > 5000); // Should be large

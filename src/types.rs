@@ -128,7 +128,7 @@ pub enum Message {
 ///
 /// Used to produce a content hash from the post-filter data so that
 /// consumers can detect when the *consumer-facing* payload has changed,
-/// even if the upstream source (XML/JSONL) is identical.
+/// even if the upstream JSONL line is identical.
 pub fn calculate_content_hash(data: &serde_json::Value) -> String {
     let json_str = serde_json::to_string(data).unwrap_or_default();
     let mut hasher = Sha256::new();
@@ -147,10 +147,6 @@ pub struct DataMessage {
     pub dump_version: String,
     #[serde(flatten)]
     pub data: serde_json::Value,
-    /// Raw XML fragment for data quality inspection; never serialized to AMQP
-    #[serde(skip)]
-    #[allow(dead_code)]
-    pub raw_xml: Option<Vec<u8>>,
 }
 
 /// File completion message
@@ -180,22 +176,6 @@ pub struct ExtractionCompleteMessage {
     /// field existed still deserializes.
     #[serde(default)]
     pub skipped_line_counts: std::collections::HashMap<String, u64>,
-}
-
-/// File information from S3
-#[derive(Debug, Clone)]
-pub struct S3FileInfo {
-    pub name: String,
-    pub size: u64,
-}
-
-/// Local file information with metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalFileInfo {
-    pub path: String,
-    pub checksum: String,
-    pub version: String,
-    pub size: u64,
 }
 
 #[cfg(test)]

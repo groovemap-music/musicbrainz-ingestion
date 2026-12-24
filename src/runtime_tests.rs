@@ -92,7 +92,6 @@ async fn test_message_batcher_basic() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -144,7 +143,6 @@ async fn test_message_batcher_respects_batch_size() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -188,7 +186,6 @@ async fn test_message_batcher_timeout_flush() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -406,13 +403,8 @@ async fn test_message_batcher_triggers_state_save() {
     // state_save_interval = 5, send exactly 5 messages to trigger a save
     let save_interval = 5usize;
     for i in 0..save_interval {
-        let message = DataMessage {
-            id: i.to_string(),
-            sha256: format!("hash{i}"),
-            data: serde_json::json!({}),
-            dump_version: "20260101".to_string(),
-            raw_xml: None,
-        };
+        let message =
+            DataMessage { id: i.to_string(), sha256: format!("hash{i}"), data: serde_json::json!({}), dump_version: "20260101".to_string() };
         parse_sender.send(message).await.unwrap();
     }
     drop(parse_sender);
@@ -545,7 +537,6 @@ async fn test_message_batcher_multiple_batch_sizes() {
             sha256: format!("sha{}", i),
             data: serde_json::json!({ "test": format!("test{}", i) }),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }

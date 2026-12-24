@@ -55,13 +55,8 @@ async fn test_message_batcher_single_message() {
     };
 
     // Send one message
-    let message = DataMessage {
-        id: "1".to_string(),
-        sha256: "hash1".to_string(),
-        data: json!({"name": "Test Artist"}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let message =
+        DataMessage { id: "1".to_string(), sha256: "hash1".to_string(), data: json!({"name": "Test Artist"}), dump_version: "20260101".to_string() };
     tx.send(message).await.unwrap();
     drop(tx);
 
@@ -101,7 +96,6 @@ async fn test_message_batcher_multiple_batches() {
             sha256: format!("hash{}", i),
             data: json!({"name": format!("Artist {}", i)}),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         tx.send(message).await.unwrap();
     }
@@ -150,7 +144,6 @@ async fn test_message_batcher_saves_final_state_marker() {
             sha256: format!("hash{}", i),
             data: json!({"name": format!("Artist {}", i)}),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         tx.send(message).await.unwrap();
     }
@@ -213,7 +206,6 @@ async fn test_message_batcher_final_batch_increments_total_batches() {
             sha256: format!("hash{}", i),
             data: json!({"name": format!("Artist {}", i)}),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         tx.send(message).await.unwrap();
     }
@@ -260,13 +252,8 @@ async fn test_message_batcher_saves_marker_on_read_only_path_warns() {
     };
 
     // Send one message so the batcher has work to do
-    let message = DataMessage {
-        id: "1".to_string(),
-        sha256: "hash1".to_string(),
-        data: json!({"name": "Test"}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let message =
+        DataMessage { id: "1".to_string(), sha256: "hash1".to_string(), data: json!({"name": "Test"}), dump_version: "20260101".to_string() };
     tx.send(message).await.unwrap();
     drop(tx);
 
@@ -311,7 +298,6 @@ async fn test_message_batcher_periodic_state_save() {
             sha256: format!("hash{}", i),
             data: json!({"name": format!("Artist {}", i)}),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         tx.send(message).await.unwrap();
     }
