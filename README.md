@@ -100,7 +100,8 @@ code, see [Development](#development).
 ## Configuration
 
 All settings are environment variables; the service reads no configuration file. Unparsable
-numbers fall back to the default.
+numbers fall back to the default. `musicbrainz-ingestion --help` lists every variable with its
+default and a one-line meaning; a test fails when the source reads one that `--help` omits.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -125,6 +126,7 @@ numbers fall back to the default.
 | `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` | unset | A dump version whose empty or dropped record counts the operator accepts. It applies to that version only. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
 | `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. During the cooldown `/health` stays up and reports `extraction_status: failed`, and SIGTERM or Ctrl+C exits at once. |
+| `MUSICBRAINZ_XZ_THREADS` | `min(CPU count, 6)` | Threads for the xz re-encode of a dump file. |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |
 
 This table covers the core settings. Telemetry uses the standard `OTEL_*` variables listed under
@@ -133,7 +135,7 @@ This table covers the core settings. Telemetry uses the standard `OTEL_*` variab
 
 ## Structured logging
 
-Every log line is one JSON object in the shared GrooveMap schema that the Python services
+Every log line, including the startup banner, is one JSON object in the shared GrooveMap schema that the Python services
 emit through `common.config.setup_logging`:
 
 ```json
