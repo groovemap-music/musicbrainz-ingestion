@@ -1607,3 +1607,124 @@ fn test_prune_old_versions_with_keep_one_leaves_only_the_current() {
     assert!(prune_old_versions(root.path(), "20260101-000001", 0).is_empty());
     assert!(root.path().join("20260101-000001").is_dir());
 }
+
+// ── fallback to the newest complete version ─────────────────────────────
+
+/// Mock the four tarballs and the SHA256SUMS of `version`; returns the mocks to keep alive.
+async fn mock_complete_version(server: &mut mockito::ServerGuard, version: &str) -> Vec<mockito::Mock> {
+    let mut mocks = Vec::new();
+    let mut sha256_lines = String::new();
+    for entity in &["artist", "label", "release-group", "release"] {
+        let content = format!("{{\"id\":\"test-{entity}\"}}\n");
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let mut header = tar::Header::new_gnu();
+            header.set_path(format!("{entity}/mbdump/{entity}")).unwrap();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, content.as_bytes()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(&tar_data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        sha256_lines.push_str(&format!("{} *{entity}.tar.xz\n", hex::encode(sha2::Sha256::digest(&compressed))));
+        mocks.push(
+            server
+                .mock("GET", format!("/{version}/{entity}.tar.xz").as_str())
+                .with_status(200)
+                .with_body(compressed)
+                .create_async()
+                .await,
+        );
+    }
+    mocks.push(
+        server
+            .mock("GET", format!("/{version}/SHA256SUMS").as_str())
+            .with_status(200)
+            .with_body(sha256_lines)
+            .create_async()
+            .await,
+    );
+    mocks
+}
+
+#[tokio::test]
+async fn test_download_latest_falls_back_when_newest_sha256sums_404() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(404).create_async().await;
+    let _older = mock_complete_version(&mut server, "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260101-000001"));
+    assert!(dir.path().join("20260101-000001").join("artist.jsonl.xz").exists());
+    assert!(!dir.path().join("20260105-000001").exists(), "the incomplete newer directory must not be created");
+}
+
+#[tokio::test]
+async fn test_download_latest_falls_back_when_newest_lacks_a_tarball() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server
+        .mock("GET", "/20260105-000001/SHA256SUMS")
+        .with_status(200)
+        .with_body("abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 *label.tar.xz\n")
+        .create_async()
+        .await;
+    let _older = mock_complete_version(&mut server, "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert_eq!(result.version(), "20260101-000001");
+}
+
+#[tokio::test]
+async fn test_download_latest_fails_when_no_version_is_complete() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _a = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(404).create_async().await;
+    let _b = server.mock("GET", "/20260101-000001/SHA256SUMS").with_status(404).create_async().await;
+
+    let err = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap_err().to_string();
+
+    assert!(err.contains("No complete MusicBrainz dump version"), "{err}");
+    assert!(err.contains("20260105-000001") && err.contains("20260101-000001"), "every skipped version is named: {err}");
+}
+
+#[tokio::test]
+async fn test_download_latest_server_error_on_newest_does_not_fall_back() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(503).expect_at_least(1).create_async().await;
+    // The older version is complete: reaching it would be the bug.
+    let older = server.mock("GET", "/20260101-000001/SHA256SUMS").with_status(200).expect(0).create_async().await;
+
+    let cfg = PoliteConfig {
+        min_gap: std::time::Duration::from_millis(1),
+        max_retry_after: std::time::Duration::from_millis(1),
+        max_throttle_retries: 1,
+        request_timeout: std::time::Duration::from_secs(5),
+        read_timeout: std::time::Duration::from_secs(5),
+    };
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).with_polite_config(cfg).download_latest().await;
+
+    assert!(result.is_err(), "a 503 on the newest SHA256SUMS says nothing about the version and must fail the run");
+    older.assert_async().await;
+    assert!(!dir.path().join("20260101-000001").exists());
+}

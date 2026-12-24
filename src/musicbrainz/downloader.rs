@@ -336,6 +336,14 @@ impl MbDownloader {
         Self { output_directory, base_url, client, shutdown: CancellationToken::new() }
     }
 
+    /// Replace the HTTP client's pacing and retry policy. Tests use it to make the throttle
+    /// retries (429/503, up to 30 minutes each by default) take milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_polite_config(mut self, cfg: PoliteConfig) -> Self {
+        self.client = PoliteClient::new(cfg).expect("polite HTTP client init failed");
+        self
+    }
+
     /// Stop the download as soon as `shutdown` is cancelled: between body chunks, and during
     /// any request, rate-limit wait or retry backoff. The download then fails with
     /// [`DownloadInterrupted`]. Without this a SIGTERM waits out a multi-hour download.
@@ -370,10 +378,61 @@ impl MbDownloader {
             return Err(anyhow::anyhow!("No version directories found at {}", self.base_url));
         }
 
-        let version = &versions[0];
-        info!("📋 Latest MusicBrainz dump version: {}", version);
+        // Walk the index newest first and take the first version that is usable: already on
+        // disk in full, or with a SHA256SUMS that lists every tarball. A directory MetaBrainz
+        // has created but not filled yet must not fail the run (a first run would exit, a
+        // periodic run would lose a whole cycle); the older complete dump is taken instead.
+        let mut skipped: Vec<String> = Vec::new();
+        for version in &versions {
+            if self.is_version_complete(&self.output_directory.join(version)) {
+                info!("📋 Latest usable MusicBrainz dump version: {} (already on disk)", version);
+                return self.download_version(version).await;
+            }
+            match self.fetch_sha256sums(version).await? {
+                Ok(checksums) => {
+                    info!("📋 Latest usable MusicBrainz dump version: {}", version);
+                    return self.download_with_checksums(version, &checksums).await;
+                }
+                Err(reason) => {
+                    warn!("⏭️ Skipping MusicBrainz dump version {}: {}", version, reason);
+                    skipped.push(format!("{version}: {reason}"));
+                }
+            }
+        }
+        Err(anyhow::anyhow!("No complete MusicBrainz dump version found at {} ({})", self.base_url, skipped.join("; ")))
+    }
 
-        self.download_version(version).await
+    /// Fetch and check the `SHA256SUMS` of `version`.
+    ///
+    /// The outer `Result` is a failure of the run (transport error, shutdown, an unexpected HTTP
+    /// status). The inner one says whether the version is usable: `Err(reason)` means the
+    /// directory is not published completely yet (`SHA256SUMS` is 404/410 or does not list all
+    /// four tarballs), so the caller may fall back to an older version. Other HTTP statuses,
+    /// such as a 5xx, fail the run instead: they say nothing about the version and silently
+    /// moving to an older dump on a transient outage would be wrong.
+    async fn fetch_sha256sums(&self, version: &str) -> Result<std::result::Result<HashMap<String, String>, String>> {
+        let sha_url = format!("{}{}/SHA256SUMS", self.base_url, version);
+        info!("⬇️ Fetching SHA256SUMS from {}...", sha_url);
+        let sha_response = self.unless_shutdown(self.client.get(&sha_url)).await?.context("Failed to fetch SHA256SUMS")?;
+        let status = sha_response.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+            return Ok(Err(format!("SHA256SUMS returned HTTP {status} for {sha_url}")));
+        }
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("MusicBrainz SHA256SUMS returned HTTP {} for {}", status, sha_url));
+        }
+        let sha_content = self.unless_shutdown(sha_response.text()).await?.context("Failed to read SHA256SUMS")?;
+        let checksums = parse_sha256sums(&sha_content);
+        // An entity already extracted by an earlier run needs no tarball line (see the per-entity
+        // resume in `download_with_checksums`), so only the entities still to fetch must be listed.
+        let version_dir = self.output_directory.join(version); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        for entity in MB_ENTITIES {
+            let tarball_name = format!("{entity}.tar.xz");
+            if !checksums.contains_key(&tarball_name) && !entity_is_complete(&version_dir, entity) {
+                return Ok(Err(format!("No SHA256 checksum found for {tarball_name} in SHA256SUMS")));
+            }
+        }
+        Ok(Ok(checksums))
     }
 
     /// Download every entity file of `version` that is not on disk yet.
@@ -390,14 +449,15 @@ impl MbDownloader {
         }
 
         // Step 3: Download SHA256SUMS
-        let sha_url = format!("{}{}/SHA256SUMS", self.base_url, version);
-        info!("⬇️ Fetching SHA256SUMS from {}...", sha_url);
-        let sha_response = self.unless_shutdown(self.client.get(&sha_url)).await?.context("Failed to fetch SHA256SUMS")?;
-        if !sha_response.status().is_success() {
-            return Err(anyhow::anyhow!("MusicBrainz SHA256SUMS returned HTTP {} for {}", sha_response.status(), sha_url));
-        }
-        let sha_content = self.unless_shutdown(sha_response.text()).await?.context("Failed to read SHA256SUMS")?;
-        let checksums = parse_sha256sums(&sha_content);
+        let checksums = match self.fetch_sha256sums(version).await? {
+            Ok(checksums) => checksums,
+            Err(reason) => return Err(anyhow::anyhow!("MusicBrainz dump {version} is not usable: {reason}")),
+        };
+        self.download_with_checksums(version, &checksums).await
+    }
+
+    async fn download_with_checksums(&self, version: &str, checksums: &HashMap<String, String>) -> Result<MbDownloadResult> {
+        let version_dir = self.output_directory.join(version); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
         // Step 4: Create version directory
         fs::create_dir_all(&version_dir).await.with_context(|| format!("Failed to create directory: {:?}", version_dir))?;
