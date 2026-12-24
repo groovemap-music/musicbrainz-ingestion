@@ -120,17 +120,16 @@ default and a one-line meaning; a test fails when the source reads one that `--h
 | `HEALTH_PORT` | `8000` | Port of the HTTP control server. |
 | `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |
 | `TRIGGER_TOKEN` / `TRIGGER_TOKEN_FILE` | unset | Bearer token `POST /trigger` requires. Unset, `/trigger` answers 503 and starts nothing. |
-| `MAX_WORKERS` | CPU count | Worker threads. |
 | `BATCH_SIZE` | `100` | Records per AMQP batch. |
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
-| `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
+| `PROGRESS_LOG_INTERVAL` | `100000` | Records between progress log lines while a dump file is parsed. A positive integer; anything else logs a warning and uses the default. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
 | `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
 | `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` | `10` | How far, in percent, an entity type's record count may fall below the last completed version's and still be announced. A larger drop, or a type with 0 records, is not announced complete; see [Record-count floor](docs/extraction.md#record-count-floor). |
 | `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` | unset | A dump version whose empty or dropped record counts the operator accepts. It applies to that version only. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
 | `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. During the cooldown `/health` stays up and reports `extraction_status: failed`, and SIGTERM or Ctrl+C exits at once. |
-| `MUSICBRAINZ_XZ_THREADS` | `min(CPU count, 6)` | Threads for the xz re-encode of a dump file. |
+| `MUSICBRAINZ_XZ_THREADS` | `min(CPU count, 6)` | Threads for the xz re-encode of each downloaded dump file. Integer from 1 to 64; anything else logs a warning and uses the default. More threads is faster and uses more memory; see [XZ threads](docs/extraction.md#xz-threads). |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |
 
 This table covers the core settings. Telemetry uses the standard `OTEL_*` variables listed under

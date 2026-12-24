@@ -713,7 +713,10 @@ fn test_parse_mb_jsonl_file_stamps_every_message_with_dump_version() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, "20260301-000000").unwrap().records;
+    let count =
+        parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, "20260301-000000", crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64)
+            .unwrap()
+            .records;
     assert_eq!(count, 2);
 
     for _ in 0..2 {
@@ -744,7 +747,16 @@ fn test_parse_mb_jsonl_file_artists() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
+    let count = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(count, 2);
 
     let msg1 = rt.block_on(receiver.recv()).unwrap();
@@ -774,7 +786,15 @@ fn test_parse_mb_jsonl_file_skips_malformed_lines() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let summary = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap();
     // Only the good line is a record; the two bad ones are counted as skipped, by line number.
     assert_eq!(summary, ParseSummary { records: 1, skipped_lines: 2, first_skipped_lines: vec![1, 3] });
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -801,7 +821,15 @@ fn test_parse_mb_jsonl_file_skips_and_counts_lines_that_are_not_records() {
     temp_file.flush().unwrap();
 
     let (sender, mut receiver) = mpsc::channel(10);
-    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let summary = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap();
     assert_eq!(summary, ParseSummary { records: 2, skipped_lines: 4, first_skipped_lines: vec![2, 3, 4, 5] });
     let mut sent = Vec::new();
     while let Ok(msg) = receiver.try_recv() {
@@ -833,7 +861,15 @@ fn test_parse_mb_jsonl_file_counts_every_skip_and_samples_line_numbers() {
     temp_file.flush().unwrap();
 
     let (sender, _receiver) = mpsc::channel(10);
-    let summary = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap();
+    let summary = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap();
 
     assert_eq!(summary.records, 2);
     assert_eq!(summary.skipped_lines, 8);
@@ -960,7 +996,16 @@ fn test_parse_mb_jsonl_file_with_discogs_map_enriches_relations() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, Some(&map), TEST_DUMP_VERSION).unwrap().records;
+    let count = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        Some(&map),
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -1010,7 +1055,10 @@ fn test_parse_mb_jsonl_file_labels() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION).unwrap().records;
+    let count =
+        parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION, crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64)
+            .unwrap()
+            .records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -1038,7 +1086,16 @@ fn test_parse_mb_jsonl_file_releases() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Releases, sender, None, TEST_DUMP_VERSION).unwrap().records;
+    let count = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Releases,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -1069,7 +1126,16 @@ fn test_parse_mb_jsonl_file_with_empty_lines() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (sender, mut receiver) = mpsc::channel(10);
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
+    let count = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(count, 1);
 
     let msg = rt.block_on(receiver.recv()).unwrap();
@@ -1137,7 +1203,16 @@ fn test_parse_mb_jsonl_file_receiver_dropped() {
     drop(receiver);
 
     // Should stop gracefully without error — returns count of records sent before drop
-    let count = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION).unwrap().records;
+    let count = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     // Count should be 0 since the very first blocking_send should fail (receiver dropped)
     assert_eq!(count, 0);
 }
@@ -1215,7 +1290,8 @@ fn test_parse_mb_jsonl_file_truncated_xz_is_fatal_not_busyloop() {
         // Generous channel so blocking_send never blocks; we want the read error, not backpressure.
         let (sender, _receiver) = mpsc::channel(100_000);
         // Keep the receiver alive for the duration of the parse.
-        let result = parse_mb_jsonl_file(&path, DataType::Artists, sender, None, TEST_DUMP_VERSION);
+        let result =
+            parse_mb_jsonl_file(&path, DataType::Artists, sender, None, TEST_DUMP_VERSION, crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64);
         let _ = tx.send(result.is_err());
         drop(_receiver);
     });
@@ -1244,12 +1320,70 @@ fn test_parse_mb_jsonl_file_truncated_xz_error_chain_names_the_decoder_error() {
     temp_file.flush().unwrap();
 
     let (sender, _receiver) = mpsc::channel(4096);
-    let err = parse_mb_jsonl_file(temp_file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION)
-        .expect_err("a truncated xz stream cannot be read to the end");
+    let err = parse_mb_jsonl_file(
+        temp_file.path(),
+        DataType::Artists,
+        sender,
+        None,
+        TEST_DUMP_VERSION,
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .expect_err("a truncated xz stream cannot be read to the end");
 
     // `{}` shows only the outermost context; the logs print `{:#}`, which must reach the decoder.
     assert_eq!(err.to_string(), format!("Failed to read line while parsing MusicBrainz JSONL from {:?}", temp_file.path()));
     let chain = format!("{err:#}");
     assert!(chain.len() > err.to_string().len(), "the alternate format appends the cause: {chain}");
     assert!(chain.ends_with("premature eof"), "the decoder error is the last link of the chain: {chain}");
+}
+
+/// `PROGRESS_LOG_INTERVAL` sets the cadence of the progress line: 5 records at an interval of 2
+/// log "Parsed 2" and "Parsed 4", and nothing at the old hard-coded 100,000.
+#[test]
+fn test_parse_progress_is_logged_at_the_given_interval() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tempfile::NamedTempFile;
+    use tokio::sync::mpsc;
+    use xz2::write::XzEncoder;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let run = |interval: u64| -> String {
+        let line = minimal_line(DataType::Labels);
+        let content = format!("{line}\n").repeat(5);
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let mut encoder = XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(content.as_bytes()).unwrap();
+        temp_file.write_all(&encoder.finish().unwrap()).unwrap();
+        temp_file.flush().unwrap();
+
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let (sender, _receiver) = mpsc::channel(10);
+        let summary = tracing::subscriber::with_default(subscriber, || {
+            parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION, interval).unwrap()
+        });
+        assert_eq!(summary.records, 5);
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    };
+
+    let small = run(2);
+    assert!(small.contains("Parsed 2 labels MusicBrainz records"), "{small}");
+    assert!(small.contains("Parsed 4 labels MusicBrainz records"), "{small}");
+    assert!(!small.contains("Parsed 5 labels MusicBrainz records") && !small.contains("Parsed 3 labels MusicBrainz records"), "{small}");
+
+    let default = run(crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64);
+    assert!(!default.contains("Parsed "), "no progress line below the default interval: {default}");
 }

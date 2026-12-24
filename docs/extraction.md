@@ -39,6 +39,21 @@ Pass `--force-reprocess` or set `FORCE_REPROCESS=true` to reprocess the selected
 Otherwise the [state marker](state-marker-system.md) skips completed files and resumes an
 incomplete version at file granularity.
 
+### XZ threads
+
+The recompression to `.jsonl.xz` uses a multi-threaded xz encoder at preset 1. The thread
+count is `MUSICBRAINZ_XZ_THREADS`, an integer from 1 to 64. Unset, it is `min(CPU count, 6)`.
+A value that is not an integer in that range logs a warning and the default is used. Each
+thread holds its own encoder state, so more threads is faster and uses more memory. The
+setting changes only how quickly the download step runs; the output is a standard xz stream
+whatever the count.
+
+### Settings that do not exist
+
+`MAX_WORKERS` is not a setting. The extractor handles one dump file at a time through a fixed
+parser, batcher and publisher pipeline, so there is no worker pool to size. If it is still
+set at startup, the service logs one warning and ignores it.
+
 
 ## Disk budget
 
@@ -81,6 +96,9 @@ While the service waits to retry, `GET /health` reports `extraction_status: fail
 retry runs. `POST /trigger` still starts a run at once.
 
 ## Parsing and enrichment
+
+While a file is parsed, the service logs a progress line every `PROGRESS_LOG_INTERVAL`
+records (default 100000, a positive integer).
 
 The published entities are `artists`, `labels`, `release-groups`, and `releases`. A first
 artist pass builds an MBID-to-Discogs-ID map used only to enrich MusicBrainz relationship

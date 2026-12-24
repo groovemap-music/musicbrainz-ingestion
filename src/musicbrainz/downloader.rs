@@ -850,14 +850,27 @@ const DEFAULT_XZ_THREADS: u32 = 6;
 /// the data is only re-read once by the parser. See the bead measurements for the choice.
 const XZ_PRESET: u32 = 1;
 
-/// Resolve the encoder thread count: `MUSICBRAINZ_XZ_THREADS` if set to a positive integer,
-/// otherwise `min(available cores, 6)`. Never returns 0.
+/// Largest accepted `MUSICBRAINZ_XZ_THREADS`. Each thread holds its own encoder state, so a
+/// typo like `600` would otherwise ask for gigabytes of memory.
+pub(crate) const MAX_XZ_THREADS: u32 = 64;
+
+/// Resolve the encoder thread count: `MUSICBRAINZ_XZ_THREADS` if set to an integer from 1 to
+/// [`MAX_XZ_THREADS`], otherwise `min(available cores, 6)`. A set but invalid value logs a
+/// warning and falls back to that default. Never returns 0.
 pub(crate) fn xz_threads() -> u32 {
-    resolve_xz_threads(std::env::var(XZ_THREADS_ENV).ok().as_deref(), std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1))
+    let value = std::env::var(XZ_THREADS_ENV).ok();
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let threads = resolve_xz_threads(value.as_deref(), cores);
+    if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+        && v.parse::<u32>().ok().filter(|n| (1..=MAX_XZ_THREADS).contains(n)).is_none()
+    {
+        warn!("⚠️ {XZ_THREADS_ENV}={v:?} is not an integer from 1 to {MAX_XZ_THREADS}; using {threads}");
+    }
+    threads
 }
 
 pub(crate) fn resolve_xz_threads(env_value: Option<&str>, cores: u32) -> u32 {
-    if let Some(n) = env_value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| *n > 0) {
+    if let Some(n) = env_value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=MAX_XZ_THREADS).contains(n)) {
         return n;
     }
     cores.clamp(1, DEFAULT_XZ_THREADS)
