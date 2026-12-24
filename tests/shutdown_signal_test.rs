@@ -180,7 +180,7 @@ fn assert_cooldown_ends_on(signal: &str) {
     binary.wait_for_log("Sleeping 600s before exiting", Duration::from_secs(30));
 
     let health = get_health(health_port).unwrap_or_else(|| panic!("/health went dark during the failure cooldown:\n{}", binary.log()));
-    assert!(health.starts_with("HTTP/1.1 200"), "unexpected /health response:\n{health}");
+    assert!(health.starts_with("HTTP/1.1 503"), "a failed run answers 503, unexpected /health response:\n{health}");
     assert!(health.contains(r#""extraction_status":"failed""#), "/health must report the failed run during the cooldown:\n{health}");
 
     let signalled_at = Instant::now();

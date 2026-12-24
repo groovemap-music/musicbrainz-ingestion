@@ -138,9 +138,10 @@ ENV LOG_LEVEL=INFO
 # loopback (-p 127.0.0.1:8000:8000) unless a trusted proxy fronts it.
 ENV HEALTH_BIND=0.0.0.0
 
-# Health check
+# Health check: probes HEALTH_PORT (default 8000). Shell form so the variable is expanded; /health
+# answers 503 while the last run is failed.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=3 \
-    CMD ["curl", "-f", "http://localhost:8000/health"]
+    CMD curl -fsS "http://localhost:${HEALTH_PORT:-8000}/health" || exit 1
 
 # Expose health port
 EXPOSE 8000
