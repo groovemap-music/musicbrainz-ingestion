@@ -385,3 +385,65 @@ fn test_max_workers_is_not_a_documented_setting() {
     assert!(ENV_SETTINGS.iter().all(|s| s.name != "MAX_WORKERS"));
     assert!(!include_str!("../../README.md").contains("`MAX_WORKERS` |"));
 }
+
+#[test]
+fn test_parse_dump_base_url_normalises_trailing_slashes() {
+    let expected = "http://127.0.0.1:54224/json-dumps/";
+    for raw in [
+        "http://127.0.0.1:54224/json-dumps",
+        "http://127.0.0.1:54224/json-dumps/",
+        "http://127.0.0.1:54224/json-dumps//",
+        "  http://127.0.0.1:54224/json-dumps  ",
+    ] {
+        assert_eq!(parse_dump_base_url(raw).unwrap(), expected, "input {raw:?}");
+    }
+}
+
+#[test]
+fn test_parse_dump_base_url_keeps_a_bare_host_as_root() {
+    assert_eq!(parse_dump_base_url("https://mirror.example.org").unwrap(), "https://mirror.example.org/");
+    assert_eq!(parse_dump_base_url("https://mirror.example.org/").unwrap(), "https://mirror.example.org/");
+}
+
+#[test]
+fn test_parse_dump_base_url_rejects_invalid_urls() {
+    for raw in [
+        "",
+        "not a url",
+        "ftp://mirror.example.org/json-dumps/",
+        "file:///var/dumps/",
+        "http://",
+        "http://127.0.0.1:54224/json-dumps/?page=2",
+        "http://127.0.0.1:54224/json-dumps/#latest",
+        "http://127.0.0.1:54224/json-dumps/?",
+    ] {
+        let err = parse_dump_base_url(raw).expect_err(raw);
+        assert!(err.to_string().contains("MUSICBRAINZ_DUMP_URL"), "{raw:?}: {err}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_from_env_rejects_invalid_dump_url_at_startup() {
+    unsafe {
+        std::env::set_var("MUSICBRAINZ_DUMP_URL", "ftp://mirror.example.org/json-dumps/");
+    }
+    let err = ExtractorConfig::from_env().expect_err("a non-http dump URL must fail startup").to_string();
+    unsafe {
+        std::env::remove_var("MUSICBRAINZ_DUMP_URL");
+    }
+    assert!(err.contains("http or https"), "{err}");
+}
+
+#[test]
+#[serial]
+fn test_from_env_normalises_dump_url_without_trailing_slash() {
+    unsafe {
+        std::env::set_var("MUSICBRAINZ_DUMP_URL", "http://127.0.0.1:54224/json-dumps");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    unsafe {
+        std::env::remove_var("MUSICBRAINZ_DUMP_URL");
+    }
+    assert_eq!(config.musicbrainz_dump_url, "http://127.0.0.1:54224/json-dumps/");
+}

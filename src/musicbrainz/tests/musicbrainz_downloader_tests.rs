@@ -1622,6 +1622,11 @@ fn test_prune_old_versions_with_keep_one_leaves_only_the_current() {
 
 /// Mock the four tarballs and the SHA256SUMS of `version`; returns the mocks to keep alive.
 async fn mock_complete_version(server: &mut mockito::ServerGuard, version: &str) -> Vec<mockito::Mock> {
+    mock_complete_version_under(server, "", version).await
+}
+
+/// As [`mock_complete_version`], with every path under `prefix` (e.g. `/json-dumps`).
+async fn mock_complete_version_under(server: &mut mockito::ServerGuard, prefix: &str, version: &str) -> Vec<mockito::Mock> {
     let mut mocks = Vec::new();
     let mut sha256_lines = String::new();
     for entity in &["artist", "label", "release-group", "release"] {
@@ -1643,7 +1648,7 @@ async fn mock_complete_version(server: &mut mockito::ServerGuard, version: &str)
         sha256_lines.push_str(&format!("{} *{entity}.tar.xz\n", hex::encode(sha2::Sha256::digest(&compressed))));
         mocks.push(
             server
-                .mock("GET", format!("/{version}/{entity}.tar.xz").as_str())
+                .mock("GET", format!("{prefix}/{version}/{entity}.tar.xz").as_str())
                 .with_status(200)
                 .with_body(compressed)
                 .create_async()
@@ -1652,7 +1657,7 @@ async fn mock_complete_version(server: &mut mockito::ServerGuard, version: &str)
     }
     mocks.push(
         server
-            .mock("GET", format!("/{version}/SHA256SUMS").as_str())
+            .mock("GET", format!("{prefix}/{version}/SHA256SUMS").as_str())
             .with_status(200)
             .with_body(sha256_lines)
             .create_async()
@@ -1737,4 +1742,65 @@ async fn test_download_latest_server_error_on_newest_does_not_fall_back() {
     assert!(result.is_err(), "a 503 on the newest SHA256SUMS says nothing about the version and must fail the run");
     older.assert_async().await;
     assert!(!dir.path().join("20260101-000001").exists());
+}
+
+// ── dump base URL: the trailing slash is optional ───────────────────────
+
+#[test]
+fn test_dump_url_is_the_same_with_or_without_a_trailing_slash() {
+    let dir = PathBuf::from("/unused");
+    let bases = ["http://127.0.0.1:54224/json-dumps", "http://127.0.0.1:54224/json-dumps/", "http://127.0.0.1:54224/json-dumps//"];
+    for base in bases {
+        let downloader = MbDownloader::new(dir.clone(), base.to_string());
+        assert_eq!(
+            downloader.dump_url("20260101-000001/SHA256SUMS").unwrap(),
+            "http://127.0.0.1:54224/json-dumps/20260101-000001/SHA256SUMS",
+            "base {base:?}"
+        );
+        assert_eq!(
+            downloader.dump_url("20260101-000001/artist.tar.xz").unwrap(),
+            "http://127.0.0.1:54224/json-dumps/20260101-000001/artist.tar.xz",
+            "base {base:?}"
+        );
+    }
+}
+
+#[test]
+fn test_dump_url_keeps_a_bare_host_root() {
+    let downloader = MbDownloader::new(PathBuf::from("/unused"), "http://127.0.0.1:54224".to_string());
+    assert_eq!(downloader.dump_url("20260101-000001/SHA256SUMS").unwrap(), "http://127.0.0.1:54224/20260101-000001/SHA256SUMS");
+}
+
+#[tokio::test]
+async fn test_download_latest_without_trailing_slash_requests_the_dump_paths() {
+    // The reported scenario: MUSICBRAINZ_DUMP_URL=<host>/json-dumps. The index and every dump file
+    // must be requested under /json-dumps/, never as /json-dumps20260101-000001/....
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/json-dumps", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a>"#;
+    let _index = server.mock("GET", "/json-dumps/").with_status(200).with_body(index_html).create_async().await;
+    let mocks = mock_complete_version_under(&mut server, "/json-dumps", "20260101-000001").await;
+    let misrouted = server.mock("GET", mockito::Matcher::Regex("^/json-dumps[0-9]".into())).with_status(404).expect(0).create_async().await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260101-000001"));
+    assert!(dir.path().join("20260101-000001").join("artist.jsonl.xz").exists());
+    misrouted.assert_async().await;
+    drop(mocks);
+}
+
+#[tokio::test]
+async fn test_download_latest_with_double_trailing_slash_requests_the_same_paths() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/json-dumps//", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a>"#;
+    let _index = server.mock("GET", "/json-dumps/").with_status(200).with_body(index_html).create_async().await;
+    let _mocks = mock_complete_version_under(&mut server, "/json-dumps", "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert_eq!(result.version(), "20260101-000001");
 }

@@ -10,6 +10,9 @@ use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 /// The default of `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`.
 pub const DEFAULT_MAX_RECORD_DROP_PERCENT: u64 = 10;
 
+/// The MetaBrainz JSON dump index, the default of `MUSICBRAINZ_DUMP_URL`.
+pub const DEFAULT_DUMP_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/";
+
 /// How many dump versions stay on disk once a version has been processed.
 pub const DEFAULT_KEEP_VERSIONS: usize = 1;
 
@@ -45,7 +48,11 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     setting("RABBITMQ_USERNAME", "groovemap", "Broker user. RABBITMQ_USERNAME_FILE reads it from a file."),
     setting("RABBITMQ_PASSWORD", "groovemap", "Broker password. RABBITMQ_PASSWORD_FILE reads it from a file."),
     setting("MUSICBRAINZ_ROOT", "/musicbrainz-data", "Where dumps and state markers are stored."),
-    setting("MUSICBRAINZ_DUMP_URL", "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/", "Source of the MusicBrainz JSON dumps."),
+    setting(
+        "MUSICBRAINZ_DUMP_URL",
+        DEFAULT_DUMP_URL,
+        "Source of the MusicBrainz JSON dumps: an http(s) URL of the index. A trailing slash is optional.",
+    ),
     setting("MUSICBRAINZ_EXCHANGE_PREFIX", "groovemap-musicbrainz", "Prefix of the RabbitMQ exchange names."),
     setting("PERIODIC_CHECK_DAYS", "15", "Days between checks for a new dump (at least 1)."),
     setting("MUSICBRAINZ_KEEP_VERSIONS", "1", "Dump versions kept on disk once one is processed (at least 1)."),
@@ -168,7 +175,7 @@ impl Default for ExtractorConfig {
             state_save_interval: 5000,
             musicbrainz_root: PathBuf::from("/musicbrainz-data"),
             musicbrainz_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
-            musicbrainz_dump_url: "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string(),
+            musicbrainz_dump_url: DEFAULT_DUMP_URL.to_string(),
             max_skipped_lines: 0,
             max_record_drop_percent: DEFAULT_MAX_RECORD_DROP_PERCENT,
             accept_record_counts_for: None,
@@ -191,6 +198,34 @@ fn read_secret(env_var: &str, default: &str) -> Result<String> {
 }
 
 /// Build an AMQP connection URL from its component parts, percent-encoding credentials.
+/// Validates `MUSICBRAINZ_DUMP_URL` and returns it in the one form the downloader joins dump
+/// paths onto: an http or https URL with a host, no query or fragment, and a path ending in
+/// exactly one `/`.
+pub fn parse_dump_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let url = url::Url::parse(trimmed).with_context(|| format!("MUSICBRAINZ_DUMP_URL is not a valid URL: {trimmed:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must be an http or https URL, not {:?}: {trimmed:?}", url.scheme());
+    }
+    if !url.host_str().is_some_and(|host| !host.is_empty()) {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL has no host: {trimmed:?}");
+    }
+    if url.query().is_some() {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must not have a query string: {trimmed:?}");
+    }
+    if url.fragment().is_some() {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must not have a fragment: {trimmed:?}");
+    }
+    Ok(with_single_trailing_slash(trimmed))
+}
+
+/// `raw` with its trailing slashes replaced by exactly one, so that a relative path joins onto it
+/// as a directory: `.../json-dumps`, `.../json-dumps/` and `.../json-dumps//` all become
+/// `.../json-dumps/`.
+pub fn with_single_trailing_slash(raw: &str) -> String {
+    format!("{}/", raw.trim().trim_end_matches('/'))
+}
+
 fn build_amqp_url(user: &str, password: &str, host: &str, port: &str) -> String {
     let encoded_user = urlencoding::encode(user);
     let encoded_password = urlencoding::encode(password);
@@ -235,8 +270,9 @@ impl ExtractorConfig {
 
         let musicbrainz_exchange_prefix = std::env::var("MUSICBRAINZ_EXCHANGE_PREFIX").unwrap_or_else(|_| DEFAULT_EXCHANGE_PREFIX.to_string());
 
-        let musicbrainz_dump_url =
-            std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string());
+        // Validated here, once, so a bad URL stops the service at startup rather than failing
+        // the first download. Every dump URL is then joined onto this one base.
+        let musicbrainz_dump_url = parse_dump_base_url(&std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| DEFAULT_DUMP_URL.to_string()))?;
 
         // Like the other numbers, an unparsable value falls back to the default. Here that is
         // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
