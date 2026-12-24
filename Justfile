@@ -4,13 +4,14 @@ cargo_audit_tool := "cargo:cargo-audit@0.22.2"
 cargo_cyclonedx_tool := "cargo:cargo-cyclonedx@0.5.9"
 cargo_deny_tool := "cargo:cargo-deny@0.20.2"
 cargo_llvm_cov_tool := "cargo:cargo-llvm-cov@0.9.0"
+cargo_machete_tool := "cargo:cargo-machete@0.10.1"
 
 default:
     @just --list
 
 bootstrap:
     mise install --jobs 1
-    mise install --jobs 1 {{cargo_audit_tool}} {{cargo_cyclonedx_tool}} {{cargo_deny_tool}} {{cargo_llvm_cov_tool}}
+    mise install --jobs 1 {{cargo_audit_tool}} {{cargo_cyclonedx_tool}} {{cargo_deny_tool}} {{cargo_llvm_cov_tool}} {{cargo_machete_tool}}
     # .mise.toml [env] sets RUSTC_WRAPPER=sccache, so the pinned sccache must be on PATH.
     sccache --version
 
@@ -18,7 +19,7 @@ setup: bootstrap
     just hygiene --fetch
     cargo fetch --locked
 
-check: bootstrap format-check lint test contract-check repository-check repository-tests build-check license-check secret-scan bump-preview (hygiene "--base" "origin/main")
+check: bootstrap format-check lint test unused-deps contract-check repository-check repository-tests build-check license-check secret-scan bump-preview (hygiene "--base" "origin/main")
 
 format:
     cargo fmt --all
@@ -62,6 +63,17 @@ install-check:
 
 build-check:
     cargo check --all-targets --all-features --locked
+
+# Two checks, each covering what the other misses:
+# - cargo-machete, with --with-metadata because without it it misses unused dev-dependencies here.
+#   It is a text search, so a crate named like a module of this crate (`config`) passes it.
+# - cargo's own `unused_dependencies` lint, which does catch `config`, but not a crate another
+#   dependency also pulls in (it missed bytes, once_cell and encoding_rs). It is only a warning, made
+#   fatal here and not in Cargo.toml: [lints.cargo] = "deny" would break the Dockerfile's
+#   dependency-cache stage, which builds an empty main.rs that uses no dependency.
+unused-deps: bootstrap
+    mise exec {{cargo_machete_tool}} -- cargo machete --with-metadata
+    CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features --locked
 
 license-check: bootstrap
     mise exec {{cargo_deny_tool}} -- cargo deny --log-level error check licenses bans sources

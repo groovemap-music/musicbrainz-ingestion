@@ -273,6 +273,15 @@ check_dependencies = re.search(r"^check:\s*(.+)$", justfile, re.MULTILINE)
 require(check_dependencies is not None, "check recipe is missing")
 for unsafe_recipe in ("audit", "image", "release-dry-run", "history-rehearsal"):
     require(unsafe_recipe not in check_dependencies.group(1).split(), f"check must not include {unsafe_recipe}")
+require("unused-deps" in check_dependencies.group(1).split(), "check must run the unused-dependency gate")
+require(
+    re.search(r'^cargo_machete_tool := "cargo:cargo-machete@\d+\.\d+\.\d+"$', justfile, re.MULTILINE) is not None,
+    "cargo-machete must be pinned to an exact version",
+)
+require(
+    "CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features --locked" in justfile,
+    "unused-deps must make cargo's unused_dependencies warning fatal",
+)
 rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
 require("llvm-tools-preview" in rust_toolchain, "the pinned Rust toolchain must install coverage support noninteractively")
 

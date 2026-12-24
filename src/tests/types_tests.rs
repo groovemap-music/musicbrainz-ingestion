@@ -107,7 +107,6 @@ fn test_message_serialization() {
         sha256: "abc".to_string(),
         data: serde_json::json!({"test": "value"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let serialized = serde_json::to_string(&data_msg).unwrap();
@@ -120,13 +119,8 @@ fn test_message_serialization() {
 
 #[test]
 fn test_data_message_serializes_dump_version_beside_flattened_fields() {
-    let data_msg = DataMessage {
-        id: "1".to_string(),
-        sha256: "h".to_string(),
-        dump_version: "20260101".to_string(),
-        data: serde_json::json!({"name": "n"}),
-        raw_xml: None,
-    };
+    let data_msg =
+        DataMessage { id: "1".to_string(), sha256: "h".to_string(), dump_version: "20260101".to_string(), data: serde_json::json!({"name": "n"}) };
 
     let wire = serde_json::to_value(Message::Data(data_msg)).unwrap();
 
@@ -150,13 +144,7 @@ fn test_file_complete_message() {
 
 #[test]
 fn test_message_enum_data() {
-    let data_msg = DataMessage {
-        id: "1".to_string(),
-        sha256: "hash".to_string(),
-        data: serde_json::json!({}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let data_msg = DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: serde_json::json!({}), dump_version: "20260101".to_string() };
 
     let message = Message::Data(data_msg);
     match message {

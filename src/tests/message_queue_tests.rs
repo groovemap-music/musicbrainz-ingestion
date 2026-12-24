@@ -112,7 +112,6 @@ fn test_message_serialization_data() {
         sha256: "abc".to_string(),
         data: serde_json::json!({"key": "value"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let message = Message::Data(data_msg);
@@ -253,7 +252,6 @@ fn test_data_message_serialization_format() {
         sha256: "deadbeef".to_string(),
         data: serde_json::json!({"name": "Test Artist"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let message = Message::Data(data_msg);
@@ -486,13 +484,7 @@ async fn test_refused_amqp_connection_logs_its_cause_without_the_password() {
 }
 
 fn data_message(id: &str) -> DataMessage {
-    DataMessage {
-        id: id.to_string(),
-        sha256: "0".repeat(64),
-        data: serde_json::json!({"id": id}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    }
+    DataMessage { id: id.to_string(), sha256: "0".repeat(64), data: serde_json::json!({"id": id}), dump_version: "20260101".to_string() }
 }
 
 /// A batch is confirmed one message at a time. A nack (or any failed confirm) stops the batch

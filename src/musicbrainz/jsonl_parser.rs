@@ -318,7 +318,7 @@ pub fn parse_mb_artist_line(line: &str, dump_version: &str) -> Result<DataMessag
 
     let sha256 = calculate_content_hash(&data);
 
-    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data, raw_xml: None })
+    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data })
 }
 
 /// Parse a single MusicBrainz JSONL label line into a [`DataMessage`].
@@ -356,7 +356,7 @@ pub fn parse_mb_label_line(line: &str, dump_version: &str) -> Result<DataMessage
 
     let sha256 = calculate_content_hash(&data);
 
-    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data, raw_xml: None })
+    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data })
 }
 
 /// Partition a flat `relations` array into URL-type relations (those with `"target-type": "url"`).
@@ -407,7 +407,7 @@ pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessa
 
     let sha256 = calculate_content_hash(&data);
 
-    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data, raw_xml: None })
+    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data })
 }
 
 /// Parse a single MusicBrainz JSONL release-group line into a [`DataMessage`].
@@ -437,7 +437,7 @@ pub fn parse_mb_release_group_line(line: &str, dump_version: &str) -> Result<Dat
 
     let sha256 = calculate_content_hash(&data);
 
-    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data, raw_xml: None })
+    Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data })
 }
 
 /// First pass: build a map of MBID → Discogs ID by scanning URL relations in a JSONL file.
