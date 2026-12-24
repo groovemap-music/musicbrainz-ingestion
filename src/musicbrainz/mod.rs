@@ -426,9 +426,11 @@ async fn run_with_connection(
     let mut skipped_line_counts: HashMap<String, u64> = HashMap::new();
     let mut success = true;
 
-    // Each file once, in discovery order. A file found unreadable part-way through is downloaded
+    // Each file once, in the fixed dependency order of `DataType::musicbrainz()`.
+    // A file found unreadable part-way through is downloaded
     // again and goes back to the front of the queue, marked so it is not replaced twice.
-    let mut queue: std::collections::VecDeque<(DataType, PathBuf, bool)> = dump_files.iter().map(|(dt, path)| (*dt, path.clone(), false)).collect();
+    let mut queue: std::collections::VecDeque<(DataType, PathBuf, bool)> =
+        processing_order(&dump_files).into_iter().map(|(dt, path)| (dt, path, false)).collect();
     while let Some((data_type, file_path, replaced)) = queue.pop_front() {
         let (data_type, file_path) = (&data_type, &file_path);
         // Check for shutdown between files — allows graceful exit without waiting
@@ -875,6 +877,14 @@ impl Repair<'_> {
         marker.save(self.marker_path).await?;
         downloader::discover_mb_dump_files(self.versioned_root)
     }
+}
+
+/// The dump files in the fixed order of `DataType::musicbrainz()`: artists, labels, release
+/// groups, then releases. Releases reference release groups (and artists and labels), so a
+/// consumer must have seen the entities they point at first. `discover_mb_dump_files` returns a
+/// `HashMap`, whose iteration order changes from run to run, so it is never iterated directly.
+fn processing_order(dump_files: &HashMap<DataType, PathBuf>) -> Vec<(DataType, PathBuf)> {
+    DataType::musicbrainz().into_iter().filter_map(|dt| dump_files.get(&dt).map(|path| (dt, path.clone()))).collect()
 }
 
 #[cfg(test)]
