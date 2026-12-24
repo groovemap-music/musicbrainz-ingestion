@@ -11,10 +11,10 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import verify_automation_pin
+
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_CI_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
-AUTOMATION_RELEASE_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
 
 
 def require(condition: bool, message: str) -> None:
@@ -194,17 +194,17 @@ check_conceptual_diagrams()
 
 ci_workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 release_workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-automation_ci = (
-    "groovemap-music/automation/.github/workflows/reusable-ci.yml@"
-    f"{AUTOMATION_CI_REVISION}"
+# Pins are validated by shape, so a Dependabot bump to a newer release does not break this check. The tag lookup
+# itself needs the network and runs in the "Automation pin" CI job and before `just hygiene --fetch`.
+try:
+    automation_pins = verify_automation_pin.scan_workflows(ROOT / ".github" / "workflows")
+except verify_automation_pin.PinError as error:
+    raise SystemExit(f"automation pin: {error}") from error
+require(
+    sorted(pin[0] for pin in automation_pins) == ["ci.yml->reusable-ci.yml", "release.yml->reusable-release.yml"],
+    "CI and release must each pin one reusable workflow from groovemap-music/automation",
 )
-automation_release = (
-    "groovemap-music/automation/.github/workflows/reusable-release.yml@"
-    f"{AUTOMATION_RELEASE_REVISION}"
-)
-
-require(f"uses: {automation_ci}" in ci_workflow, "CI must pin the reviewed shared workflow commit")
-require(f"uses: {automation_release}" in release_workflow, "release must pin the reviewed shared workflow commit")
+require(len({(sha, tag) for _, sha, tag in automation_pins}) == 1, "CI and release must pin the same automation release")
 require(
     re.search(r"(?m)^  attestations: write$", release_workflow) is not None,
     "release caller must grant artifact and image attestation permission",
@@ -217,7 +217,7 @@ require("secrets: inherit" not in ci_workflow, "CI must map only the Codecov sec
 
 jobs_block = ci_workflow.split("\njobs:\n", maxsplit=1)[1]
 require(
-    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["required"],
+    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["automation-pin", "required"],
     "normal and Dependabot pull requests must use one identical required job graph",
 )
 for marker in (
@@ -236,6 +236,18 @@ for marker in (
     "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}",
 ):
     require(marker in ci_workflow, f"CI contract marker is missing: {marker}")
+
+automation_pin_job = jobs_block.split("\n  required:\n", maxsplit=1)[0]
+for marker in (
+    "name: Automation pin",
+    "runs-on: ubuntu-24.04",
+    "permissions:\n      contents: read",
+    "persist-credentials: false",
+    "run: python3 -I -B scripts/verify_automation_pin.py",
+):
+    require(marker in automation_pin_job, f"the caller-owned Automation pin job is missing: {marker}")
+require("secrets" not in automation_pin_job and "check-command" not in automation_pin_job, "Automation pin must not use secrets or caller commands")
+require("uses:" in automation_pin_job and automation_pin_job.count("uses:") == 1, "Automation pin may use only actions/checkout")
 
 for workflow in (ci_workflow, release_workflow):
     for reference in re.findall(r"^\s*uses:\s*([^\s#]+)", workflow, re.MULTILINE):
