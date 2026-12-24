@@ -145,7 +145,7 @@ impl MessageQueue {
                     if retry_count >= self.max_retries {
                         return Err(e).context("Failed to connect to AMQP broker after retries");
                     }
-                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {}", retry_count, self.max_retries, e);
+                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {:#}", retry_count, self.max_retries, e);
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
@@ -362,8 +362,8 @@ impl MessagePublisher for MessageQueue {
         let mut errors = Vec::new();
         for data_type in data_types {
             if let Err(e) = self.publish(Message::ExtractionComplete(message.clone()), *data_type).await {
-                error!("❌ Failed to send extraction_complete to {}: {}", data_type, e);
-                errors.push(format!("{}: {}", data_type, e));
+                error!("❌ Failed to send extraction_complete to {}: {:#}", data_type, e);
+                errors.push(format!("{}: {:#}", data_type, e));
             }
         }
 
@@ -388,13 +388,13 @@ impl MessagePublisher for MessageQueue {
         if let Some(channel) = self.channel.write().await.take()
             && let Err(e) = channel.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP channel cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP channel cleanly: {:#}", e);
         }
 
         if let Some(conn) = self.connection.write().await.take()
             && let Err(e) = conn.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP connection cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP connection cleanly: {:#}", e);
         }
 
         info!("🔌 AMQP connection closed");

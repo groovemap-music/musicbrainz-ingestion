@@ -58,25 +58,25 @@ pub fn discover_mb_dump_files(root: &Path) -> Result<HashMap<DataType, PathBuf>>
             .filter_map(|entry| match entry {
                 Ok(entry) => Some(entry),
                 Err(e) => {
-                    warn!("⚠️ Skipping unreadable entry in MusicBrainz dump directory {:?}: {}", root, e);
+                    warn!("⚠️ Skipping unreadable entry in MusicBrainz dump directory {:?}: {:#}", root, e);
                     None
                 }
             })
             .filter(|entry| match entry.file_type() {
                 Ok(ft) => ft.is_file(),
                 Err(e) => {
-                    warn!("⚠️ Cannot stat {:?} in MusicBrainz dump directory: {}", entry.path(), e);
+                    warn!("⚠️ Cannot stat {:?} in MusicBrainz dump directory: {:#}", entry.path(), e);
                     false
                 }
             })
             .collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Genuinely absent directory — nothing has been downloaded yet. Benign.
-            warn!("⚠️ MusicBrainz dump directory {:?} does not exist: {}", root, e);
+            warn!("⚠️ MusicBrainz dump directory {:?} does not exist: {:#}", root, e);
             Vec::new()
         }
         Err(e) => {
-            warn!("⚠️ Cannot list MusicBrainz dump directory {:?}: {} — falling back to exact-name probing", root, e);
+            warn!("⚠️ Cannot list MusicBrainz dump directory {:?}: {:#} — falling back to exact-name probing", root, e);
             listing_error = Some(e);
             Vec::new()
         }
@@ -215,7 +215,7 @@ pub fn prune_old_versions(root: &Path, current: &str, keep: usize) -> Vec<String
                 info!("🧹 Deleted old MusicBrainz dump version {} (keeping the {} newest)", version, keep);
                 removed.push(version.clone());
             }
-            Err(e) => warn!("⚠️ Could not delete old MusicBrainz dump version {:?}: {}", dir, e),
+            Err(e) => warn!("⚠️ Could not delete old MusicBrainz dump version {:?}: {:#}", dir, e),
         }
     }
     removed
@@ -570,7 +570,7 @@ impl MbDownloader {
             let response = match self.unless_shutdown(self.client.get(url)).await? {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("Failed to start download for {}: {}", entity, e);
+                    let msg = format!("Failed to start download for {}: {:#}", entity, e);
                     warn!("⚠️ {}", msg);
                     last_error = Some(anyhow::anyhow!(msg));
                     continue;
@@ -621,7 +621,7 @@ impl MbDownloader {
                     match recovered.read(&mut discard) {
                         Ok(0) => break,
                         Ok(_) => continue,
-                        Err(e) => return Err(anyhow::anyhow!("Failed to drain compressed stream: {}", e)),
+                        Err(e) => return Err(anyhow::anyhow!("Failed to drain compressed stream: {:#}", e)),
                     }
                 }
 
@@ -641,7 +641,7 @@ impl MbDownloader {
                     // SHA256 verified inside the blocking task — now atomically publish the
                     // fully-written, checksum-verified file at its final path.
                     if let Err(e) = fs::rename(&tmp_path, out_path).await {
-                        let msg = format!("Failed to atomically rename {:?} -> {:?}: {}", tmp_path, out_path, e);
+                        let msg = format!("Failed to atomically rename {:?} -> {:?}: {:#}", tmp_path, out_path, e);
                         warn!("⚠️ {}", msg);
                         last_error = Some(anyhow::anyhow!(msg));
                         let _ = fs::remove_file(&tmp_path).await;
@@ -680,7 +680,7 @@ impl MbDownloader {
                     return Err(DownloadInterrupted.into());
                 }
                 Err(e) => {
-                    warn!("⚠️ Attempt {}/{} failed for {}: {}", attempt, MB_MAX_DOWNLOAD_RETRIES, entity, e);
+                    warn!("⚠️ Attempt {}/{} failed for {}: {:#}", attempt, MB_MAX_DOWNLOAD_RETRIES, entity, e);
                     last_error = Some(e);
                     if tmp_path.exists() {
                         let _ = fs::remove_file(&tmp_path).await;
@@ -817,10 +817,10 @@ pub(crate) fn sync_parent_dir(path: &Path) {
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         Ok(dir) => {
             if let Err(e) = dir.sync_all() {
-                warn!("⚠️ Failed to fsync directory {:?}: {}", parent, e);
+                warn!("⚠️ Failed to fsync directory {:?}: {:#}", parent, e);
             }
         }
-        Err(e) => warn!("⚠️ Failed to open directory {:?} for fsync: {}", parent, e),
+        Err(e) => warn!("⚠️ Failed to open directory {:?} for fsync: {:#}", parent, e),
     }
 }
 

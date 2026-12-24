@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
     let config = match ExtractorConfig::from_env() {
         Ok(c) => c,
         Err(e) => {
-            error!("❌ Configuration error: {}", e);
+            error!("❌ Configuration error: {:#}", e);
             std::process::exit(1);
         }
     };
@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
         .with_trigger_token(config.trigger_token.clone());
     let health_handle = tokio::spawn(async move {
         if let Err(e) = health_server.run().await {
-            error!("❌ Health server error: {}", e);
+            error!("❌ Health server error: {:#}", e);
         }
     });
 
@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            error!("❌ musicbrainz-ingestion failed: {}", e);
+            error!("❌ musicbrainz-ingestion failed: {:#}", e);
             // Sleep before exiting so docker-compose's `restart: on-failure`
             // policy can't flap us through a rate-limit window. The polite
             // client already absorbs single Retry-After cooldowns up to the
