@@ -490,3 +490,26 @@ async fn test_no_cors_headers_on_preflight_or_responses() {
     let resp = server.router().oneshot(req).await.unwrap();
     assert!(resp.headers().get("access-control-allow-origin").is_none());
 }
+
+/// A failed last run reports unhealthy with 503; any other state is 200 healthy.
+#[tokio::test]
+async fn test_health_handler_reports_failed_run_as_unhealthy() {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+    for ok in [ExtractionStatus::Idle, ExtractionStatus::Running, ExtractionStatus::Completed, ExtractionStatus::Waiting] {
+        state.write().await.extraction_status = ok;
+        let (status, json) = health_handler(State((state.clone(), trigger.clone()))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json.0["status"], "healthy");
+    }
+    {
+        let mut s = state.write().await;
+        s.extraction_status = ExtractionStatus::Failed;
+        s.record_error("publish failed".to_string());
+    }
+    let (status, json) = health_handler(State((state, trigger))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json.0["status"], "unhealthy");
+    assert_eq!(json.0["extraction_status"], "failed");
+    assert_eq!(json.0["errors"][0], "publish failed");
+}

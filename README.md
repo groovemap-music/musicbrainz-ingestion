@@ -82,6 +82,10 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 curl http://localhost:8000/health
 ```
 
+`/health` answers `200` with `"status":"healthy"`, and `503` with `"status":"unhealthy"` while the
+last run is `failed` (the same words and codes as discogs-ingestion). The image health check probes
+`HEALTH_PORT` (default `8000`).
+
 `RABBITMQ_HOST` defaults to `rabbitmq`, a Compose service name, so the command above
 overrides it to reach a broker on your machine. (`--add-host` makes
 `host.docker.internal` resolve on Linux; Docker Desktop already provides it.) The default

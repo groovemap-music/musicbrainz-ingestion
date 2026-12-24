@@ -77,7 +77,7 @@ published again. A run forced with `{"force_reprocess": true}` that failed befor
 reprocessing (for example, the broker refused the connection) is retried forced. Once a run
 succeeds, the next check is `PERIODIC_CHECK_DAYS` later again.
 
-While the service waits to retry, `GET /health` reports `failed` and the log says when the
+While the service waits to retry, `GET /health` reports `extraction_status: failed` with `"status":"unhealthy"` and HTTP 503, and the log says when the
 retry runs. `POST /trigger` still starts a run at once.
 
 ## Parsing and enrichment
@@ -208,7 +208,7 @@ floor](#record-count-floor).
 The process listens on `HEALTH_BIND` (default loopback; `0.0.0.0` in the image) and `HEALTH_PORT`
 (default `8000`). It answers no cross-origin (CORS) requests. It exposes:
 
-- `GET /health` for lifecycle status, per-entity progress, skipped lines, and the run's
+- `GET /health` for lifecycle status (`200 healthy`; `503 unhealthy` while the last run is `failed`), per-entity progress, skipped lines, and the run's
   errors (`error_count` and `errors`, its newest 20 messages);
 - `GET /metrics` for the legacy JSON counters, `error_count` among them;
 - `GET /ready` for readiness;

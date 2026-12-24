@@ -111,13 +111,27 @@ async fn require_trigger_token(State(token): State<Option<String>>, request: Req
 
 async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let state = state.read().await;
-    (StatusCode::OK, Json(health_json(&state)))
+    // A failed run is unhealthy until the next attempt starts (the loop retries it, and
+    // POST /trigger can), the same words and code as discogs-ingestion. Answering 200 hid the
+    // failure from the container health check and from anything that reads only the code.
+    // A run that is waiting for its next schedule is healthy: that is the normal idle state.
+    let code = if state.extraction_status == ExtractionStatus::Failed {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(health_json(&state)))
 }
 
 /// The `/health` body for `state`.
 pub(crate) fn health_json(state: &ExtractorState) -> serde_json::Value {
+    let status = if state.extraction_status == ExtractionStatus::Failed {
+        "unhealthy"
+    } else {
+        "healthy"
+    };
     json!({
-        "status": "healthy",
+        "status": status,
         "service": "musicbrainz-ingestion",
         "extraction_status": state.extraction_status.as_str(),
         "extraction_progress": {
