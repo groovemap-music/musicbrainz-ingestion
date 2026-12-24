@@ -48,6 +48,7 @@ contract-check:
 repository-check:
     mise exec -- python scripts/check-repository.py
     mise exec -- python scripts/check_error_logging.py
+    mise exec -- python scripts/check_audit_policy.py
 
 repository-tests:
     PYTHONDONTWRITEBYTECODE=1 mise exec -- python -m unittest discover -s tests -p 'test_*.py'
