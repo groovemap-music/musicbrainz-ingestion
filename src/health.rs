@@ -111,8 +111,12 @@ async fn require_trigger_token(State(token): State<Option<String>>, request: Req
 
 async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let state = state.read().await;
+    (StatusCode::OK, Json(health_json(&state)))
+}
 
-    let health = json!({
+/// The `/health` body for `state`.
+pub(crate) fn health_json(state: &ExtractorState) -> serde_json::Value {
+    json!({
         "status": "healthy",
         "service": "musicbrainz-ingestion",
         "extraction_status": state.extraction_status.as_str(),
@@ -132,6 +136,10 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
             "releases": state.skipped_lines.releases,
             "total": state.skipped_lines.total(),
         },
+        // The run's error count and its newest error messages (bounded), so a failed parse,
+        // batch or publish is visible without reading the logs or the state marker.
+        "error_count": state.error_count,
+        "errors": state.recent_errors,
         "last_extraction_time": {
             "artists": state.last_extraction_time.get(&crate::types::DataType::Artists).map(|t| t.elapsed().as_secs_f64()),
             "labels": state.last_extraction_time.get(&crate::types::DataType::Labels).map(|t| t.elapsed().as_secs_f64()),
@@ -139,9 +147,7 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
             "releases": state.last_extraction_time.get(&crate::types::DataType::Releases).map(|t| t.elapsed().as_secs_f64()),
         },
         "timestamp": Utc::now().to_rfc3339(),
-    });
-
-    (StatusCode::OK, Json(health))
+    })
 }
 
 async fn metrics_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {

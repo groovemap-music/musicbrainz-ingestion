@@ -39,7 +39,7 @@ const PUBLISH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// Scope limit: `mandatory` only detects total unroutability. If one consumer has
 /// declared and bound its queue but another has not, the message is routable and this
 /// check passes — partial-consumer loss is out of scope here.
-fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, String)>) -> Result<()> {
+pub(crate) fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, String)>) -> Result<()> {
     if let Some((reply_code, reply_text)) = returned {
         return Err(anyhow::anyhow!(
             "Message to exchange '{}' was returned as unroutable ({} {}) — no consumer queue is bound",
@@ -56,12 +56,53 @@ fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, S
     Ok(())
 }
 
+/// A batch the broker did not confirm in full.
+///
+/// Messages are published and confirmed one at a time, in order, so the first `confirmed`
+/// messages of the batch reached the broker and the rest did not: the one that failed was
+/// nacked, returned as unroutable or not confirmed in time, and those after it were never sent.
+#[derive(Debug, thiserror::Error)]
+#[error("{confirmed} message(s) of the batch confirmed, then: {cause:#}")]
+pub struct BatchPublishError {
+    pub confirmed: u64,
+    pub cause: anyhow::Error,
+}
+
+impl BatchPublishError {
+    /// A failure before any message of the batch was confirmed.
+    pub fn none_confirmed(cause: anyhow::Error) -> Self {
+        Self { confirmed: 0, cause }
+    }
+}
+
+/// Publish each message of a batch with `publish_one`, stopping at the first failure, and count
+/// the messages `publish_one` confirmed.
+pub(crate) async fn publish_each<F, Fut>(messages: Vec<DataMessage>, mut publish_one: F) -> std::result::Result<(), BatchPublishError>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    // Every message before the one at `confirmed` was confirmed.
+    for (confirmed, message) in (0u64..).zip(messages) {
+        let result = match serde_json::to_vec(&Message::Data(message)).context("Failed to serialize message") {
+            Ok(payload) => publish_one(payload).await,
+            Err(e) => Err(e),
+        };
+        if let Err(cause) = result {
+            return Err(BatchPublishError { confirmed, cause });
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait MessagePublisher: Send + Sync {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()>;
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()>;
-    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()>;
+    /// Publish a batch, confirming each message. On failure the error says how many of the
+    /// batch's messages the broker confirmed before it.
+    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError>;
     async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
     async fn send_extraction_complete(
         &self,
@@ -307,8 +348,8 @@ impl MessagePublisher for MessageQueue {
         self.publish_payload(&channel, &exchange_name, &payload).instrument(span).await
     }
 
-    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
-        let channel = self.get_channel().await?;
+    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError> {
+        let channel = self.get_channel().await.map_err(BatchPublishError::none_confirmed)?;
         let exchange_name = self.exchange_name(data_type);
 
         // One PRODUCER span per BATCH, not per message: a monthly dump is O(100M) records
@@ -316,17 +357,10 @@ impl MessagePublisher for MessageQueue {
         // the batch is injected with this span's context.
         let span = telemetry::publish_span(&exchange_name);
 
-        async move {
-            for message in messages {
-                let payload = serde_json::to_vec(&Message::Data(message)).context("Failed to serialize message")?;
-
-                self.publish_payload(&channel, &exchange_name, &payload).await?;
-            }
-
-            Ok(())
-        }
-        .instrument(span)
-        .await
+        let (channel, exchange_name) = (&channel, exchange_name.as_str());
+        publish_each(messages, move |payload| async move { self.publish_payload(channel, exchange_name, &payload).await })
+            .instrument(span)
+            .await
     }
 
     async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {

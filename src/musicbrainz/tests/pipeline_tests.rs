@@ -13,7 +13,7 @@
 //! `cfg(test)`.
 
 use super::*;
-use crate::message_queue::MessagePublisher;
+use crate::message_queue::{BatchPublishError, MessagePublisher};
 use crate::state_marker::StateMarker;
 use crate::types::Message;
 use async_trait::async_trait;
@@ -76,6 +76,9 @@ struct Faults {
     /// The broker stops confirming messages of this type once it has accepted this many. The
     /// batch that crosses the limit fails part-way through, as a confirm timeout does.
     stop_confirming: Option<(DataType, usize)>,
+    /// The broker nacks the message of this type at this 0-based position, failing its batch
+    /// there; the messages before it were confirmed.
+    nack: Option<(DataType, usize)>,
     /// `file_complete` for this type is not confirmed.
     file_complete_fails_for: Option<DataType>,
     /// `extraction_complete` is not confirmed.
@@ -157,7 +160,7 @@ impl MessagePublisher for RecordingPublisher {
         Ok(())
     }
 
-    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
+    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError> {
         let state = self.state.lock().unwrap().clone();
         if let Some(state) = state {
             let status = state.read().await.extraction_status;
@@ -165,12 +168,20 @@ impl MessagePublisher for RecordingPublisher {
         }
         self.event(Event::Batch(data_type));
 
+        // Like the real publisher: one message at a time, each confirmed before the next is
+        // sent, stopping at the first that is not, and counting the ones that were.
         let limit = self.faults.stop_confirming.filter(|(t, _)| *t == data_type).map(|(_, n)| n);
+        let nack = self.faults.nack.filter(|(t, _)| *t == data_type).map(|(_, n)| n);
         let mut published = self.published.lock().unwrap();
         let accepted = published.entry(data_type).or_default();
-        for message in messages {
+        for (confirmed, message) in (0u64..).zip(messages) {
             if limit.is_some_and(|n| accepted.len() >= n) {
-                anyhow::bail!("Timed out after 30s waiting for publisher confirm");
+                return Err(BatchPublishError { confirmed, cause: anyhow::anyhow!("Timed out after 30s waiting for publisher confirm") });
+            }
+            if nack.is_some_and(|n| accepted.len() == n) {
+                // A nacked message is not kept by the broker.
+                let cause = crate::message_queue::check_confirmation("groovemap-musicbrainz-test", false, None).unwrap_err();
+                return Err(BatchPublishError { confirmed, cause });
             }
             accepted.push(message);
         }
@@ -1186,8 +1197,16 @@ async fn test_an_unreadable_file_with_no_recorded_checksum_is_downloaded_again()
     assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
     assert_checksums_recorded(&harness, &marker);
 
+    // The failed read is an error, counted on /health and /metrics and kept in the marker,
+    // even though the run then recovered from it.
+    let read_errors: Vec<&String> = marker.processing_phase.errors.iter().filter(|e| e.contains("reading the file failed")).collect();
+    assert_eq!(read_errors.len(), 1, "{:?}", marker.processing_phase.errors);
+    assert!(read_errors[0].starts_with("release.jsonl.xz: "), "{read_errors:?}");
+
     // /health counts the replaced file's records once, not the abandoned attempt's too.
     let state = run.state.read().await;
+    assert_eq!(state.error_count, 1, "the parser failure must be counted");
+    assert!(state.recent_errors[0].contains("reading the file failed"), "{:?}", state.recent_errors);
     assert_eq!(state.extraction_status, ExtractionStatus::Completed);
     assert_eq!(state.extraction_progress.get(DataType::Releases), 500);
     assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group", "release"]));
@@ -1514,19 +1533,115 @@ async fn test_broker_that_stops_confirming_fails_the_file_and_the_next_run_compl
     assert_eq!(run.state.read().await.extraction_progress.total(), 20, "/health reports every type's total after a resume");
 }
 
-/// The marker must count only what the broker confirmed. F14 (gm-musicbrainz-ingestion-h4j)
-/// fixes this.
+/// Collects the events logged while it is the thread's default subscriber.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    /// Capture the events this thread logs until the guard is dropped. A `#[tokio::test]` runs
+    /// the pipeline's async tasks on the test's own thread, so their events are captured too.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let capture = Self::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        (capture, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// F14: the marker, /health and the log report what the broker confirmed, not what was read.
+/// The broker stops confirming releases after 2 of 5: the release file is recorded with 2
+/// published messages and status Failed, the totals add up to what was confirmed, the error is
+/// counted and kept in the marker and on /health, and the log says the file failed with its
+/// confirmed count instead of "Completed".
 #[tokio::test]
-#[ignore = "F14 (gm-musicbrainz-ingestion-h4j): the marker does not count the messages the broker confirmed"]
 async fn test_marker_counts_only_confirmed_messages() {
     let mut harness = Harness::new().await;
     harness.serve(&clean_dump(5), &[]).await;
     let publisher = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
 
-    harness.run(&publisher).await;
+    let (logs, guard) = LogCapture::start();
+    let run = harness.run(&publisher).await;
+    drop(guard);
+
+    assert!(!run.succeeded());
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 2));
 
     let marker = harness.marker().await.unwrap();
-    assert_eq!(marker.processing_phase.progress_by_file["release.jsonl.xz"].messages_published, 2);
+    let release = &marker.processing_phase.progress_by_file["release.jsonl.xz"];
+    assert_eq!(release.messages_published, 2, "only the confirmed messages count as published");
+    assert_eq!(release.records_extracted, 5, "every record read is still counted as read");
+    assert_eq!(release.batches_sent, 1, "only the batch the broker confirmed in full counts as sent");
+    assert_eq!(release.status, PhaseStatus::Failed);
+    assert_eq!(marker.summary.files_by_type["releases"], PhaseStatus::Failed);
+    for entity in ["artist", "label", "release-group"] {
+        let file = &marker.processing_phase.progress_by_file[&dump_file_name(entity)];
+        assert_eq!((file.records_extracted, file.messages_published, file.batches_sent), (5, 5, 3), "{entity}");
+    }
+    assert_eq!(marker.publishing_phase.messages_published, 3 * 5 + 2, "the total is what the broker confirmed");
+    assert_eq!(marker.publishing_phase.messages_published as usize, publisher.published_count());
+    assert_eq!(marker.publishing_phase.batches_sent, 3 * 3 + 1);
+    assert_eq!(marker.publishing_phase.errors.len(), 1, "{:?}", marker.publishing_phase.errors);
+    assert!(
+        marker.publishing_phase.errors[0].starts_with("release.jsonl.xz: publishing failed after 2 confirmed message(s)"),
+        "{:?}",
+        marker.publishing_phase.errors
+    );
+    assert!(marker.publishing_phase.errors[0].contains("waiting for publisher confirm"), "{:?}", marker.publishing_phase.errors);
+
+    {
+        let state = run.state.read().await;
+        assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+        assert_eq!(state.error_count, 1, "one broker fault is one error: {:?}", state.recent_errors);
+        assert_eq!(state.recent_errors.len(), 1);
+        assert!(state.recent_errors.iter().any(|e| e.contains("release.jsonl.xz")), "{:?}", state.recent_errors);
+    }
+    let health = crate::health::health_json(&*run.state.read().await);
+    assert_eq!(health["error_count"], run.state.read().await.error_count);
+    assert!(health["errors"][0].as_str().unwrap().contains("waiting for publisher confirm"), "{health}");
+
+    let logs = logs.text();
+    assert!(logs.contains("MusicBrainz releases extraction failed: 2 of 5 records published"), "{logs}");
+    assert!(!logs.contains("Completed MusicBrainz releases extraction"), "{logs}");
+}
+
+/// A nacked message is not published, and neither is anything after it in its batch; the
+/// messages of the batch confirmed before it are. Here the broker nacks the 4th release, in
+/// the middle of the second batch of 2, so 3 releases count as published.
+#[tokio::test]
+async fn test_a_nacked_message_is_not_counted_as_published() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { nack: Some((DataType::Releases, 3)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded(), "a nacked message must fail the file");
+    assert_eq!(publisher.ids(DataType::Releases), expected_ids("release", 3));
+    assert_eq!(publisher.file_complete_for(DataType::Releases), None);
+    let marker = harness.marker().await.unwrap();
+    let release = &marker.processing_phase.progress_by_file["release.jsonl.xz"];
+    assert_eq!((release.messages_published, release.batches_sent, release.status), (3, 1, PhaseStatus::Failed));
+    assert!(marker.publishing_phase.errors.iter().any(|e| e.contains("not acknowledged")), "{:?}", marker.publishing_phase.errors);
+    assert!(run.state.read().await.error_count >= 1);
 }
 
 /// A `file_complete` the broker does not confirm leaves the file pending and the version

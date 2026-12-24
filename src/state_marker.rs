@@ -7,6 +7,19 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+/// The most error messages a phase's `errors` list keeps. Older ones are dropped first, so the
+/// list shows the most recent causes without growing across runs of the same version.
+pub const MAX_PHASE_ERRORS: usize = 20;
+
+/// Append `error` to a phase's `errors`, keeping only the newest [`MAX_PHASE_ERRORS`].
+fn push_bounded(errors: &mut Vec<String>, error: String) {
+    errors.push(error);
+    if errors.len() > MAX_PHASE_ERRORS {
+        let excess = errors.len() - MAX_PHASE_ERRORS;
+        errors.drain(..excess);
+    }
+}
+
 /// Phase status for tracking progress
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,8 +84,12 @@ impl Default for DownloadPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileProcessingStatus {
     pub status: PhaseStatus,
+    /// Records the parser read from the file and handed to the batcher.
     pub records_extracted: u64,
+    /// Messages the broker confirmed (acked and routed). A nacked, returned or timed-out
+    /// message is not counted, so a completed file has `messages_published == records_extracted`.
     pub messages_published: u64,
+    /// Batches the broker confirmed in full.
     pub batches_sent: u64,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -388,7 +405,17 @@ impl StateMarker {
     /// Mark the download pass as failed with `error`.
     pub fn fail_download(&mut self, error: String) {
         self.download_phase.status = PhaseStatus::Failed;
-        self.download_phase.errors.push(error);
+        push_bounded(&mut self.download_phase.errors, error);
+    }
+
+    /// Record why processing failed, in `processing_phase.errors` (bounded).
+    pub fn record_processing_error(&mut self, error: String) {
+        push_bounded(&mut self.processing_phase.errors, error);
+    }
+
+    /// Record why publishing failed, in `publishing_phase.errors` (bounded).
+    pub fn record_publishing_error(&mut self, error: String) {
+        push_bounded(&mut self.publishing_phase.errors, error);
     }
 
     /// The SHA-256 recorded for the bytes of `filename` when they were downloaded or first
@@ -539,9 +566,31 @@ impl StateMarker {
             status.batches_sent = batches;
         }
 
+        self.sync_published();
+    }
+
+    /// Record how many records of `filename` the parser has handed on so far.
+    pub fn update_file_records(&mut self, filename: &str, records: u64) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.records_extracted = records;
+        }
+        self.sync_phase_totals();
+    }
+
+    /// Record how many messages of `filename` the broker has confirmed so far, and how many
+    /// batches it confirmed in full. Only the publisher calls this, after each batch's confirms.
+    pub fn record_published(&mut self, filename: &str, messages: u64, batches: u64) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.messages_published = messages;
+            status.batches_sent = batches;
+        }
+        self.sync_published();
+    }
+
+    /// Recompute the totals and, once anything is confirmed, mark publishing as under way.
+    fn sync_published(&mut self) {
         self.sync_phase_totals();
 
-        // Update publishing phase status if any messages have been published
         if self.publishing_phase.messages_published > 0 {
             self.publishing_phase.status = PhaseStatus::InProgress;
             self.publishing_phase.last_amqp_heartbeat = Some(Utc::now());
@@ -554,10 +603,8 @@ impl StateMarker {
             status.status = PhaseStatus::Completed;
             status.completed_at = Some(Utc::now());
             status.records_extracted = records;
-            // Only set messages_published if it was not tracked independently
-            if status.messages_published == 0 {
-                status.messages_published = records;
-            }
+            // messages_published is left as the publisher recorded it: only confirmed
+            // messages count, so it is never filled in from the record count.
         }
 
         self.processing_phase.files_processed += 1;
@@ -565,6 +612,18 @@ impl StateMarker {
 
         if let Some(data_type) = extract_data_type(filename) {
             self.summary.files_by_type.insert(data_type, PhaseStatus::Completed);
+        }
+    }
+
+    /// Mark the processing of `filename` as failed (its causes are recorded in the phase's
+    /// `errors` as they happen). The file stays pending, so the next run processes it again
+    /// from its first record.
+    pub fn fail_file_processing(&mut self, filename: &str) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.status = PhaseStatus::Failed;
+        }
+        if let Some(data_type) = extract_data_type(filename) {
+            self.summary.files_by_type.insert(data_type, PhaseStatus::Failed);
         }
     }
 

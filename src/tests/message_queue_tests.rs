@@ -484,3 +484,49 @@ async fn test_refused_amqp_connection_logs_its_cause_without_the_password() {
     assert!(!text.contains("s3cr3t-pass"), "the password must never be logged: {text}");
     assert!(!format!("{err:#}").contains("s3cr3t-pass"), "the returned error must not carry the password: {err:#}");
 }
+
+fn data_message(id: &str) -> DataMessage {
+    DataMessage {
+        id: id.to_string(),
+        sha256: "0".repeat(64),
+        data: serde_json::json!({"id": id}),
+        dump_version: "20260101".to_string(),
+        raw_xml: None,
+    }
+}
+
+/// A batch is confirmed one message at a time. A nack (or any failed confirm) stops the batch
+/// there, and the error carries the number confirmed before it: the nacked message and the
+/// ones after it are not published.
+#[tokio::test]
+async fn test_publish_each_counts_only_messages_confirmed_before_a_nack() {
+    let sent = std::sync::Mutex::new(0usize);
+    let messages = (0..5).map(|n| data_message(&format!("m{n}"))).collect();
+
+    let error = publish_each(messages, |_payload| {
+        let attempt = {
+            let mut sent = sent.lock().unwrap();
+            *sent += 1;
+            *sent
+        };
+        async move {
+            if attempt == 3 {
+                check_confirmation("groovemap-musicbrainz-releases", false, None)
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.confirmed, 2);
+    assert_eq!(*sent.lock().unwrap(), 3, "nothing is sent after the nacked message");
+    assert!(format!("{error:#}").contains("not acknowledged"), "{error:#}");
+}
+
+#[tokio::test]
+async fn test_publish_each_confirms_a_whole_batch() {
+    let messages = (0..3).map(|n| data_message(&format!("m{n}"))).collect();
+    assert!(publish_each(messages, |_payload| async { Ok(()) }).await.is_ok());
+}

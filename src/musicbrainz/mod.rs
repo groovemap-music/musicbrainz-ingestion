@@ -23,7 +23,7 @@ use self::record_floor::{CompletedCounts, CountVerdict, RecordFloor};
 use crate::config::ExtractorConfig;
 use crate::message_queue::MessagePublisher;
 use crate::runtime::{
-    BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
+    BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, PublisherConfig, initial_run_outcome, message_batcher, message_publisher,
     reset_status_after_failed_check, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
@@ -196,6 +196,7 @@ async fn process_run(
         s.completed_files.clear();
         s.active_connections.clear();
         s.error_count = 0;
+        s.recent_errors.clear();
         s.skipped_lines = ExtractionProgress::default();
         s.extraction_status = ExtractionStatus::Running;
     }
@@ -516,13 +517,19 @@ async fn run_with_connection(
 
         // Spawn publisher
         let pub_mq = mq.clone();
-        let pub_dt = *data_type;
-        let pub_state = state.clone();
+        let publisher_config = PublisherConfig {
+            data_type: *data_type,
+            state: state.clone(),
+            state_marker: state_marker.clone(),
+            marker_path: marker_path.clone(),
+            file_name: file_name.to_string(),
+            state_save_interval: config.state_save_interval,
+        };
         // The publisher task runs under the root span so each batch's PRODUCER span is a
         // child of this file's `extract`, not a detached root.
         let publish_parent = extract_span.clone();
         let publisher_handle =
-            tokio::spawn(async move { message_publisher(batch_receiver, pub_mq, pub_dt, pub_state).await }.instrument(publish_parent));
+            tokio::spawn(async move { message_publisher(batch_receiver, pub_mq, publisher_config).await }.instrument(publish_parent));
 
         // Wait for all stages — use per-file success flag to avoid cross-file bleed
         let mut file_success = true;
@@ -534,12 +541,16 @@ async fn run_with_connection(
             Ok(Ok(summary)) => summary,
             Ok(Err(e)) => {
                 error!("❌ MusicBrainz parser failed for {}: {:#}", data_type, e);
+                telemetry::record_error(telemetry::Stage::Parse);
+                record_file_error(state, &state_marker, format!("{file_name}: reading the file failed: {e:#}")).await;
                 file_success = false;
                 read_error = Some(format!("{e:#}"));
                 ParseSummary::default()
             }
             Err(e) => {
                 error!("❌ MusicBrainz parser task panicked for {}: {:#}", data_type, e);
+                telemetry::record_error(telemetry::Stage::Parse);
+                record_file_error(state, &state_marker, format!("{file_name}: the parser task panicked: {e:#}")).await;
                 file_success = false;
                 ParseSummary::default()
             }
@@ -547,28 +558,54 @@ async fn run_with_connection(
         let total_count = parse_summary.records;
         let skipped_lines = parse_summary.skipped_lines;
 
-        match batcher_handle.await {
-            Ok(Ok(())) => {}
+        let batcher_error = match batcher_handle.await {
+            Ok(Ok(())) => None,
             Ok(Err(e)) => {
                 error!("❌ MusicBrainz batcher failed for {}: {:#}", data_type, e);
-                file_success = false;
+                Some(format!("{file_name}: batching failed: {e:#}"))
             }
             Err(e) => {
                 error!("❌ MusicBrainz batcher task panicked for {}: {:#}", data_type, e);
-                file_success = false;
+                Some(format!("{file_name}: the batcher task panicked: {e:#}"))
             }
-        }
+        };
 
-        match publisher_handle.await {
-            Ok(Ok(())) => {}
+        let publisher_failed = match publisher_handle.await {
+            Ok(Ok(())) => false,
             Ok(Err(e)) => {
+                // Already counted and recorded by the publisher, with what the broker confirmed.
                 error!("❌ MusicBrainz publisher failed for {}: {:#}", data_type, e);
-                file_success = false;
+                true
             }
             Err(e) => {
                 error!("❌ MusicBrainz publisher task panicked for {}: {:#}", data_type, e);
-                file_success = false;
+                telemetry::record_error(telemetry::Stage::Publish);
+                record_file_error(state, &state_marker, format!("{file_name}: the publisher task panicked: {e:#}")).await;
+                true
             }
+        };
+        // A batcher fails on its own only when it cannot hand a batch on; once the publisher
+        // has failed that is the publisher's error, already counted, not a second one.
+        if let Some(message) = batcher_error {
+            if !publisher_failed {
+                record_file_error(state, &state_marker, message).await;
+            }
+            file_success = false;
+        }
+        if publisher_failed {
+            file_success = false;
+        }
+
+        // What the broker confirmed for this file, as the publisher recorded it.
+        let published = state_marker.lock().await.processing_phase.progress_by_file.get(file_name).map_or(0, |f| f.messages_published);
+        // Every record read must have been confirmed before the file can be announced. The
+        // stages above fail when one is lost, so a difference here is a defect, not a broker
+        // fault: refuse the file rather than announce records that were never delivered.
+        if file_success && published != total_count {
+            let reason = format!("{file_name}: {total_count} record(s) read but {published} confirmed by the broker");
+            error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+            record_file_error(state, &state_marker, reason).await;
+            file_success = false;
         }
 
         // A dump file that cannot be read was damaged on disk after it was verified, or was
@@ -611,8 +648,9 @@ async fn run_with_connection(
                 file_name, skipped_lines, parse_summary.first_skipped_lines, config.max_skipped_lines
             )
         });
-        if let Some(reason) = &skip_limit_error {
+        if let Some(reason) = skip_limit_error {
             error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+            record_file_error(state, &state_marker, reason).await;
             file_success = false;
         }
         {
@@ -622,22 +660,19 @@ async fn run_with_connection(
 
         // A file that read cleanly but holds no records, or far fewer than the last completed
         // version, is not announced: a downstream purge would delete every record it lacks.
-        let floor_error = if file_success {
+        if file_success {
             match floor.check(file_name, *data_type, total_count) {
-                CountVerdict::Pass => None,
+                CountVerdict::Pass => {}
                 CountVerdict::Accepted(reason) => {
                     warn!("⚠️ Announcing MusicBrainz {} below the record floor — {}", data_type, reason);
-                    None
                 }
                 CountVerdict::Refused(reason) => {
                     error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+                    record_file_error(state, &state_marker, reason).await;
                     file_success = false;
-                    Some(reason)
                 }
             }
-        } else {
-            None
-        };
+        }
 
         if !file_success {
             success = false;
@@ -653,6 +688,10 @@ async fn run_with_connection(
             && let Err(e) = mq.send_file_complete(*data_type, file_name, total_count, skipped_lines).instrument(extract_span.clone()).await
         {
             error!("❌ Failed to send file_complete for {}: {:#}", data_type, e);
+            telemetry::record_error(telemetry::Stage::Publish);
+            let message = format!("{file_name}: file_complete was not confirmed: {e:#}");
+            state_marker.lock().await.record_publishing_error(message.clone());
+            state.write().await.record_error(message);
             file_success = false;
             success = false;
         }
@@ -661,9 +700,13 @@ async fn run_with_connection(
         {
             let mut sm = state_marker.lock().await;
             sm.record_skipped_lines(file_name, skipped_lines, &parse_summary.first_skipped_lines);
-            sm.processing_phase.errors.extend(skip_limit_error.into_iter().chain(floor_error));
             if file_success {
                 sm.complete_file_processing(file_name, total_count);
+            } else {
+                // The batcher stops early when the publisher does, so take the parser's count:
+                // the marker then shows how many records were read and how many confirmed.
+                sm.update_file_records(file_name, total_count);
+                sm.fail_file_processing(file_name);
             }
             sm.save(&marker_path).await?;
         }
@@ -688,7 +731,10 @@ async fn run_with_connection(
         if file_success {
             info!("✅ Completed MusicBrainz {} extraction: {} records, {} line(s) skipped", data_type, total_count, skipped_lines);
         } else {
-            error!("❌ MusicBrainz {} extraction failed: {} records sent, {} line(s) skipped", data_type, total_count, skipped_lines);
+            error!(
+                "❌ MusicBrainz {} extraction failed: {} of {} records published, {} line(s) skipped",
+                data_type, published, total_count, skipped_lines
+            );
         }
     }
 
@@ -705,7 +751,8 @@ async fn run_with_connection(
                 CountVerdict::Accepted(reason) => warn!("⚠️ Announcing MusicBrainz version {} below the record floor — {}", version, reason),
                 CountVerdict::Refused(reason) => {
                     error!("❌ Refusing extraction_complete for MusicBrainz version {} — {}", version, reason);
-                    sm.processing_phase.errors.push(reason);
+                    sm.record_processing_error(reason.clone());
+                    state.write().await.record_error(reason);
                     success = false;
                 }
             }
@@ -718,13 +765,19 @@ async fn run_with_connection(
         let announced = CompletedCounts { version: version.clone(), completed_at: chrono::Utc::now(), record_counts: record_counts.clone() };
         if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, skipped_line_counts, &mb_types).await {
             error!("❌ Failed to send extraction_complete: {:#}", e);
+            telemetry::record_error(telemetry::Stage::Publish);
+            let message = format!("extraction_complete for version {version} was not confirmed: {e:#}");
+            state_marker.lock().await.record_publishing_error(message.clone());
+            state.write().await.record_error(message);
             success = false;
         } else if let Err(e) = announced.save(&config.musicbrainz_root).await {
             // The next version is held to these counts. Leave this one unfinished so the next
             // run announces it again and retries the save, instead of comparing the next
             // version with an older baseline.
             error!("❌ Failed to save the record counts of MusicBrainz version {}: {:#}", version, e);
-            state_marker.lock().await.processing_phase.errors.push(format!("saving the announced record counts failed: {e:#}"));
+            let message = format!("saving the announced record counts failed: {e:#}");
+            state_marker.lock().await.record_processing_error(message.clone());
+            state.write().await.record_error(message);
             success = false;
         }
     } else {
@@ -757,6 +810,13 @@ async fn run_with_connection(
     }
 
     Ok(success)
+}
+
+/// Count a failure while processing a file: on `/health` (`errors`) and `/metrics`
+/// (`error_count`), and in the state marker's `processing_phase.errors`.
+async fn record_file_error(state: &RwLock<ExtractorState>, state_marker: &tokio::sync::Mutex<StateMarker>, message: String) {
+    state_marker.lock().await.record_processing_error(message.clone());
+    state.write().await.record_error(message);
 }
 
 /// Record a successful download pass in `marker`: every file it wrote, with the checksum of the
