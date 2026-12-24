@@ -333,7 +333,18 @@ impl MbDownloader {
         // host), we'd rather surface the error on first use than panic at startup, but
         // the existing API is non-fallible here, so we fall back to a best-effort default.
         let client = PoliteClient::new(cfg).expect("polite HTTP client init failed — TLS or system config broken");
+        // The base is a directory: relative dump paths are joined onto it. Config validates the URL
+        // at startup; this only makes a base passed in directly join the same way.
+        let base_url = crate::config::with_single_trailing_slash(&base_url);
         Self { output_directory, base_url, client, shutdown: CancellationToken::new() }
+    }
+
+    /// The URL of `relative` under the dump base, joined with `Url::join` so that the base's
+    /// trailing slash, or its absence, cannot change which path is requested.
+    fn dump_url(&self, relative: &str) -> Result<String> {
+        let base = url::Url::parse(&self.base_url).with_context(|| format!("invalid MusicBrainz dump URL {}", self.base_url))?;
+        let joined = base.join(relative).with_context(|| format!("cannot join {relative:?} onto {}", self.base_url))?;
+        Ok(joined.to_string())
     }
 
     /// Replace the HTTP client's pacing and retry policy. Tests use it to make the throttle
@@ -411,7 +422,7 @@ impl MbDownloader {
     /// such as a 5xx, fail the run instead: they say nothing about the version and silently
     /// moving to an older dump on a transient outage would be wrong.
     async fn fetch_sha256sums(&self, version: &str) -> Result<std::result::Result<HashMap<String, String>, String>> {
-        let sha_url = format!("{}{}/SHA256SUMS", self.base_url, version);
+        let sha_url = self.dump_url(&format!("{version}/SHA256SUMS"))?;
         info!("⬇️ Fetching SHA256SUMS from {}...", sha_url);
         let sha_response = self.unless_shutdown(self.client.get(&sha_url)).await?.context("Failed to fetch SHA256SUMS")?;
         let status = sha_response.status();
@@ -489,7 +500,7 @@ impl MbDownloader {
                 .get(&tarball_name)
                 .ok_or_else(|| anyhow::anyhow!("No SHA256 checksum found for {} in SHA256SUMS", tarball_name))?;
 
-            let download_url = format!("{}{}/{}", self.base_url, version, tarball_name);
+            let download_url = self.dump_url(&format!("{version}/{tarball_name}"))?;
 
             // Acquisition and processing are separate phases of the run, so an entity's
             // download cannot share a span with its parse — this loop has finished every
