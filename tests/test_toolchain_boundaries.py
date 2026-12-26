@@ -13,11 +13,11 @@ from scripts import check_bump_preview
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_TOOL = re.compile(r"(?<![\w./-])(python(?:3(?:\.\d+)*)?|uvx?|gitleaks)(?=\s|$)")
 MISE_BOUNDARY = re.compile(r"\bmise\s+exec\s+--\s*$")
-# The `hygiene` recipe is copied unchanged from groovemap-music/automation's interface guide
-# ("Run publication hygiene locally"). It runs the fetched publication-hygiene script with the system
+# The `hygiene` recipe is groovemap-music/automation's interface-guide recipe ("Run publication hygiene
+# locally") with this repository's tag-verified pin guard (scripts/verify_automation_pin.py). It runs the fetched publication-hygiene script with the system
 # python3 by design, so its block (comment through `exec` line) is exempt only while it is
-# byte-identical to the documented recipe. Any other edit to it, or any other ambient Python, still fails.
-DOCUMENTED_HYGIENE_RECIPE_SHA256 = "0b09f84286a595276841a08ab99f3572495ce9f69f1b605807d60a9b91c063a6"
+# byte-identical to the recorded recipe. Any other edit to it, or any other ambient Python, still fails.
+DOCUMENTED_HYGIENE_RECIPE_SHA256 = "0f9366dcb47d1e16772fe819c612cfc434bcb840b3579c36a2ba07f6fd91b291"
 
 
 def documented_hygiene_lines(path: Path, lines: list[str]) -> set[int]:
