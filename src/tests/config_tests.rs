@@ -342,17 +342,63 @@ fn test_retry_delay_never_exceeds_the_periodic_interval() {
 
 #[test]
 #[serial]
-fn test_keep_versions_defaults_to_one_and_ignores_bad_values() {
+fn test_keep_versions_unset_or_blank_is_one() {
     assert_eq!(ExtractorConfig::default().keep_versions, 1);
-    for (value, expected) in [("3", 3), (" 2 ", 2), ("0", 1), ("many", 1), ("-1", 1)] {
-        unsafe {
-            env::set_var("MUSICBRAINZ_KEEP_VERSIONS", value);
-        }
-        assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, expected, "MUSICBRAINZ_KEEP_VERSIONS={value:?}");
+    for value in [None, Some(""), Some("   ")] {
+        assert_eq!(parse_keep_versions(value).unwrap(), 1, "MUSICBRAINZ_KEEP_VERSIONS={value:?}");
     }
     unsafe {
         env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
     }
+    assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, 1);
+    unsafe {
+        env::set_var("MUSICBRAINZ_KEEP_VERSIONS", "");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, 1);
+    unsafe {
+        env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
+    }
+}
+
+#[test]
+fn test_keep_versions_valid_values_are_kept_exactly() {
+    for (value, expected) in [("1", 1), ("3", 3), (" 2 ", 2), ("12", 12)] {
+        assert_eq!(parse_keep_versions(Some(value)).unwrap(), expected, "MUSICBRAINZ_KEEP_VERSIONS={value:?}");
+    }
+}
+
+#[test]
+fn test_keep_versions_invalid_values_are_rejected_naming_setting_and_value() {
+    for value in ["0", "-1", "3x", "three", "1.5", "2 3", "+", "99999999999999999999999999"] {
+        let err = parse_keep_versions(Some(value)).expect_err(value);
+        let message = format!("{err:#}");
+        assert!(message.contains("MUSICBRAINZ_KEEP_VERSIONS"), "setting missing from {message:?}");
+        assert!(message.contains(&format!("{value:?}")), "value {value:?} missing from {message:?}");
+        assert!(message.contains("whole number of 1 or more"), "allowed range missing from {message:?}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_keep_versions_invalid_value_stops_startup_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let old_dump = root.path().join("20260101-000001");
+    std::fs::create_dir_all(&old_dump).unwrap();
+    std::fs::write(old_dump.join("artist.jsonl.xz"), b"dump").unwrap();
+
+    unsafe {
+        env::set_var("MUSICBRAINZ_ROOT", root.path());
+        env::set_var("MUSICBRAINZ_KEEP_VERSIONS", "3x");
+    }
+    let result = ExtractorConfig::from_env();
+    unsafe {
+        env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
+        env::remove_var("MUSICBRAINZ_ROOT");
+    }
+
+    let err = result.expect_err("an invalid MUSICBRAINZ_KEEP_VERSIONS must stop startup");
+    assert!(format!("{err:#}").contains("\"3x\""), "value missing from {err:#}");
+    assert!(old_dump.join("artist.jsonl.xz").exists(), "a dump was touched by a rejected configuration");
 }
 
 #[test]
