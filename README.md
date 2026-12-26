@@ -22,40 +22,90 @@ or wait for Discogs ingestion. The two provider containers may ingest concurrent
 ## Quick start
 
 The service is for operators who run the MusicBrainz producer and developers who change
-it. It needs a reachable RabbitMQ broker and a writable data directory.
+it. It needs a reachable RabbitMQ broker **with a queue bound to its exchanges**, and a
+writable data directory.
+
+**What a first run costs.** The first run downloads the MusicBrainz JSON dump archives
+(artists, labels, release groups, releases; several GB compressed each for the larger
+ones, and `release` is by far the biggest) and extracts them, so budget tens of GB of disk
+under `MUSICBRAINZ_ROOT`, a long download, and hours of parsing and publishing rather than
+minutes. Check the sizes in the dump index (`MUSICBRAINZ_DUMP_URL`) before you start; these
+figures are guidance, not measurements. Progress is checkpointed, so a stopped run resumes.
+
+**Pick a release image.** Images are published per release and pinned by digest; there is no
+`latest` tag. The reference has the shape
+`ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>`. Find the newest
+version under this repository's GitHub Releases (or its package page), then resolve its digest:
 
 ```bash
-just image
-docker run --rm -p 8000:8000 \
+docker buildx imagetools inspect ghcr.io/groovemap-music/musicbrainz-ingestion:<version>
+export MUSICBRAINZ_INGESTION_IMAGE=ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>
+```
+
+**Easiest start: Compose.** [`compose.yaml`](compose.yaml) starts a broker with the four
+exchanges and one bound queue, plus that image (it refuses to start until
+`MUSICBRAINZ_INGESTION_IMAGE` is set):
+
+```bash
+docker compose up
+curl http://localhost:8000/health
+```
+
+**Bring your own broker.** The producer publishes every message with the AMQP `mandatory`
+flag to four fanout exchanges. An exchange with no bound queue returns each message as
+unroutable, so the file fails and the run fails. Create the user and bind a queue first
+(the producer declares the exchanges itself, but a queue can only be bound once they exist,
+so declare them here too; the arguments match what the producer declares):
+
+```bash
+rabbitmqctl add_user groovemap groovemap
+rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
+for t in artists labels release-groups releases; do
+  rabbitmqadmin declare exchange name="groovemap-musicbrainz-$t" type=fanout durable=true
+done
+rabbitmqadmin declare queue name=musicbrainz-events durable=true
+for t in artists labels release-groups releases; do
+  rabbitmqadmin declare binding source="groovemap-musicbrainz-$t" destination=musicbrainz-events
+done
+```
+
+Then pull the released image and run it:
+
+```bash
+docker pull "$MUSICBRAINZ_INGESTION_IMAGE"
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e TRIGGER_TOKEN=change-me \
   --add-host=host.docker.internal:host-gateway \
   -e RABBITMQ_HOST=host.docker.internal \
   -v musicbrainz-data:/musicbrainz-data \
-  musicbrainz-ingestion:local
+  "$MUSICBRAINZ_INGESTION_IMAGE"
 curl http://localhost:8000/health
 ```
+
+`/health` answers `200` with `"status":"healthy"`, and `503` with `"status":"unhealthy"` while the
+last run is `failed` (the same words and codes as discogs-ingestion). The image health check probes
+`HEALTH_PORT` (default `8000`).
 
 `RABBITMQ_HOST` defaults to `rabbitmq`, a Compose service name, so the command above
 overrides it to reach a broker on your machine. (`--add-host` makes
 `host.docker.internal` resolve on Linux; Docker Desktop already provides it.) The default
 credentials are `groovemap` / `groovemap`. RabbitMQ's built-in `guest` user only accepts
-loopback connections, so a container cannot use it. On a stock broker, create a matching
-user first:
-
-```bash
-rabbitmqctl add_user groovemap groovemap
-rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
-```
-
-Or use different credentials and pass them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`.
+loopback connections, so a container cannot use it. Or use different credentials and pass
+them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`. To build the image yourself instead
+(a slow, LTO release build), run `just image` and use `musicbrainz-ingestion:local`.
 
 The service checks for a newer MusicBrainz dump when it starts and then every
-`PERIODIC_CHECK_DAYS` days. Use `POST /trigger` to start a run on demand. To change the
+`PERIODIC_CHECK_DAYS` days. A later run that fails is retried after 5 minutes, then
+after longer waits up to 6 hours, until one succeeds (see [failed runs and
+retries](docs/extraction.md#failed-runs-and-retries)). Use `POST /trigger` (with `Authorization: Bearer $TRIGGER_TOKEN`) to start a run on
+demand. To change the
 code, see [Development](#development).
 
 ## Configuration
 
 All settings are environment variables; the service reads no configuration file. Unparsable
-numbers fall back to the default.
+numbers fall back to the default. `musicbrainz-ingestion --help` lists every variable with its
+default and a one-line meaning; a test fails when the source reads one that `--help` omits.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -65,15 +115,21 @@ numbers fall back to the default.
 | `MUSICBRAINZ_DUMP_URL` | MetaBrainz JSON dump index | Source of dumps. |
 | `MUSICBRAINZ_EXCHANGE_PREFIX` | `groovemap-musicbrainz` | Prefix of the RabbitMQ exchange names. |
 | `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. |
+| `MUSICBRAINZ_KEEP_VERSIONS` | `1` | Dump versions kept on disk once a version is fully processed (at least 1; the version just processed counts). Older version directories are deleted; see [Disk budget](docs/extraction.md#disk-budget). |
 | `FORCE_REPROCESS` | `false` | Reprocess the selected version (same as `--force-reprocess`). |
 | `HEALTH_PORT` | `8000` | Port of the HTTP control server. |
-| `MAX_WORKERS` | CPU count | Worker threads. |
+| `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |
+| `TRIGGER_TOKEN` / `TRIGGER_TOKEN_FILE` | unset | Bearer token `POST /trigger` requires. Unset, `/trigger` answers 503 and starts nothing. |
 | `BATCH_SIZE` | `100` | Records per AMQP batch. |
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
-| `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
+| `PROGRESS_LOG_INTERVAL` | `100000` | Records between progress log lines while a dump file is parsed. A positive integer; anything else logs a warning and uses the default. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
+| `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
+| `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` | `10` | How far, in percent, an entity type's record count may fall below the last completed version's and still be announced. A larger drop, or a type with 0 records, is not announced complete; see [Record-count floor](docs/extraction.md#record-count-floor). |
+| `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` | unset | A dump version whose empty or dropped record counts the operator accepts. It applies to that version only. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |
-| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. |
+| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a failed run, to avoid restart loops; `0` disables. During the cooldown `/health` stays up and reports `extraction_status: failed`, and SIGTERM or Ctrl+C exits at once. |
+| `MUSICBRAINZ_XZ_THREADS` | `min(CPU count, 6)` | Threads for the xz re-encode of each downloaded dump file. Integer from 1 to 64; anything else logs a warning and uses the default. More threads is faster and uses more memory; see [XZ threads](docs/extraction.md#xz-threads). |
 | `ENVIRONMENT` | `development` | Value of the `environment` log field; see below. |
 
 This table covers the core settings. Telemetry uses the standard `OTEL_*` variables listed under
@@ -82,7 +138,7 @@ This table covers the core settings. Telemetry uses the standard `OTEL_*` variab
 
 ## Structured logging
 
-Every log line is one JSON object in the shared GrooveMap schema that the Python services
+Every log line, including the startup banner, is one JSON object in the shared GrooveMap schema that the Python services
 emit through `common.config.setup_logging`:
 
 ```json
@@ -111,7 +167,7 @@ context is independent of `OTEL_RESOURCE_ATTRIBUTES`, and `LOG_LEVEL` filtering 
 The extractor pushes OpenTelemetry metrics **and traces** over **OTLP/HTTP-protobuf** to
 the collector. There is no gRPC transport and no Prometheus scrape endpoint, and the JSON
 `/health`, `/metrics`, `/ready`, and `/trigger` endpoints are unchanged — they remain part
-of the ADR-0005 HTTP contract. Only standard OTEL environment variables are read; there are
+of the [ADR 0005](https://github.com/groovemap-music/design/blob/main/docs/adr/0005-source-owned-catalog-ingestion.md) HTTP contract. Only standard OTEL environment variables are read; there are
 no GrooveMap-specific telemetry variables.
 
 | Variable | Effect |
@@ -180,7 +236,8 @@ and no span carries a payload event.
 Acquisition and processing are separate phases of a run — every entity's tarball is
 downloaded, verified, and re-compressed before the first JSONL file is parsed — so an
 entity gets one `extract` root for its download and a second for its parse and publishes,
-rather than one root spanning both.
+rather than one root spanning both. A local file found damaged is downloaded again under a
+new `extract` root of its own.
 
 Every published message carries the producer span's `traceparent` (and `tracestate` when
 one is in play) in its AMQP headers, so a consumer's `process` span joins the extractor's

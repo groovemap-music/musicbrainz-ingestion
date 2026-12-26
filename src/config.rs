@@ -1,15 +1,117 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::time::Duration;
+use tracing::warn;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
+
+/// The default of `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`.
+pub const DEFAULT_MAX_RECORD_DROP_PERCENT: u64 = 10;
+
+/// The MetaBrainz JSON dump index, the default of `MUSICBRAINZ_DUMP_URL`.
+pub const DEFAULT_DUMP_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/";
+
+/// How many dump versions stay on disk once a version has been processed.
+pub const DEFAULT_KEEP_VERSIONS: usize = 1;
+
+/// How long the service waits before retrying a run that failed, by consecutive failure: minutes
+/// at first, which outlasts a broker restart or a confirm timeout, then hours, for a longer
+/// outage. Every failure after the last keeps the last delay.
+pub const DEFAULT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(3 * 60 * 60),
+    Duration::from_secs(6 * 60 * 60),
+];
+
+/// One environment variable the binary reads: the single description `--help` and the README
+/// table are written from, kept next to the code that reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvSetting {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub help: &'static str,
+}
+
+const fn setting(name: &'static str, default: &'static str, help: &'static str) -> EnvSetting {
+    EnvSetting { name, default, help }
+}
+
+/// Every environment variable the binary reads. `--help` lists exactly these, and
+/// `tests/help_test.rs` fails when the source reads a variable that is missing here.
+pub const ENV_SETTINGS: &[EnvSetting] = &[
+    setting("RABBITMQ_HOST", "rabbitmq", "Broker host."),
+    setting("RABBITMQ_PORT", "5672", "Broker port."),
+    setting("RABBITMQ_USERNAME", "groovemap", "Broker user. RABBITMQ_USERNAME_FILE reads it from a file."),
+    setting("RABBITMQ_PASSWORD", "groovemap", "Broker password. RABBITMQ_PASSWORD_FILE reads it from a file."),
+    setting("MUSICBRAINZ_ROOT", "/musicbrainz-data", "Where dumps and state markers are stored."),
+    setting(
+        "MUSICBRAINZ_DUMP_URL",
+        DEFAULT_DUMP_URL,
+        "Source of the MusicBrainz JSON dumps: an http(s) URL of the index. A trailing slash is optional.",
+    ),
+    setting("MUSICBRAINZ_EXCHANGE_PREFIX", "groovemap-musicbrainz", "Prefix of the RabbitMQ exchange names."),
+    setting("PERIODIC_CHECK_DAYS", "15", "Days between checks for a new dump (at least 1)."),
+    setting("MUSICBRAINZ_KEEP_VERSIONS", "1", "Dump versions kept on disk once one is processed (at least 1)."),
+    setting("FORCE_REPROCESS", "false", "Reprocess the selected version; same as --force-reprocess."),
+    setting("HEALTH_PORT", "8000", "Port of the HTTP control server."),
+    setting("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
+    setting("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
+    setting("BATCH_SIZE", "100", "Records per AMQP batch."),
+    setting("QUEUE_SIZE", "5000", "Internal queue size."),
+    setting("PROGRESS_LOG_INTERVAL", "100000", "Records between progress log lines while parsing a dump file (a positive integer)."),
+    setting("STATE_SAVE_INTERVAL", "5000", "Records between state-marker checkpoints."),
+    setting("MUSICBRAINZ_MAX_SKIPPED_LINES", "0", "Unparsable lines a dump file may have and still count as extracted."),
+    setting(
+        "MUSICBRAINZ_MAX_RECORD_DROP_PERCENT",
+        "10",
+        "Percent an entity type's record count may fall below the last completed version's (at most 100).",
+    ),
+    setting("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "unset", "One dump version whose low record counts the operator accepts."),
+    setting(
+        "MUSICBRAINZ_XZ_THREADS",
+        "min(CPU count, 6)",
+        "Threads for the xz re-encode of a dump file, 1 to 64; anything else is ignored with a warning.",
+    ),
+    setting("LOG_LEVEL", "INFO", "DEBUG, INFO, WARNING (or WARN), ERROR or CRITICAL, case-insensitive."),
+    setting("FAILURE_COOLDOWN_SECS", "600", "Seconds to sleep before exiting after a failed run; 0 disables."),
+    setting("ENVIRONMENT", "unset", "Value of the `environment` field of every log line."),
+    setting("OTEL_EXPORTER_OTLP_ENDPOINT", "unset", "Collector base URL; unset disables metrics and traces."),
+    setting("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "unset", "Per-signal override of the metrics endpoint."),
+    setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "unset", "Per-signal override of the traces endpoint."),
+    setting("OTEL_METRICS_EXPORTER", "otlp", "`none` disables metrics export."),
+    setting("OTEL_TRACES_EXPORTER", "otlp", "`none` disables span export."),
+    setting("OTEL_METRIC_EXPORT_INTERVAL", "60000", "Metric export period in milliseconds."),
+    setting("OTEL_SERVICE_NAME", "musicbrainz-ingestion", "The service.name resource attribute."),
+    setting("OTEL_RESOURCE_ATTRIBUTES", "unset", "Extra resource attributes, key=value pairs."),
+    setting("OTEL_TRACES_SAMPLER", "parentbased_traceidratio", "Trace sampler name."),
+    setting("OTEL_TRACES_SAMPLER_ARG", "1.0", "Sampling ratio, 0.0 to 1.0."),
+];
+
+/// The `--help` section listing [`ENV_SETTINGS`], one variable per entry with its default.
+pub fn env_help() -> String {
+    let mut out = String::from("Environment variables:\n");
+    for s in ENV_SETTINGS {
+        out.push_str(&format!("  {}  (default: {})\n      {}\n", s.name, s.default, s.help));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractorConfig {
     pub amqp_connection: String,
     pub periodic_check_days: u64,
     pub health_port: u16,
-    pub max_workers: usize,
+    /// The address the control server listens on (`HEALTH_BIND`, default loopback). The image
+    /// sets `0.0.0.0` so a published port reaches it; publish that port on loopback or behind a
+    /// trusted proxy.
+    pub health_bind: IpAddr,
+    /// The bearer token `POST /trigger` requires (`TRIGGER_TOKEN` or `TRIGGER_TOKEN_FILE`).
+    /// Unset, `/trigger` is disabled.
+    pub trigger_token: Option<String>,
     pub batch_size: usize,
     pub queue_size: usize,
     pub progress_log_interval: usize,
@@ -17,6 +119,46 @@ pub struct ExtractorConfig {
     pub musicbrainz_root: PathBuf,
     pub musicbrainz_exchange_prefix: String,
     pub musicbrainz_dump_url: String,
+    /// The most unparsable lines one dump file may have and still count as extracted
+    /// (`MUSICBRAINZ_MAX_SKIPPED_LINES`). A file with more is failed: no `file_complete`, not
+    /// marked done, and no `extraction_complete`, so a downstream purge never treats the lost
+    /// records as deleted. The default, 0, fails a file on its first bad line.
+    pub max_skipped_lines: u64,
+    /// How far, in percent, an entity type's record count may fall below the count of the last
+    /// completed version and still be announced (`MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`, default
+    /// 10, at most 100). A larger drop refuses `file_complete` and `extraction_complete`, as an
+    /// empty type always does, because a consumer purges the rows a completed version lacks.
+    pub max_record_drop_percent: u64,
+    /// The one dump version whose low record counts the operator accepts
+    /// (`MUSICBRAINZ_ACCEPT_RECORD_COUNTS`). It names a version so that it cannot stay
+    /// switched on for the next dump.
+    pub accept_record_counts_for: Option<String>,
+    /// How many dump version directories stay on disk after a version has been processed
+    /// (`MUSICBRAINZ_KEEP_VERSIONS`, default 1, at least 1): the newest ones, the version just
+    /// processed among them. Older ones are deleted, so the data volume holds one dump (plus
+    /// the one being downloaded) instead of growing by a dump with every new version.
+    pub keep_versions: usize,
+    /// The waits before retrying a failed run, by consecutive failure (see
+    /// [`ExtractorConfig::retry_delay`]). Not read from the environment: it is
+    /// [`DEFAULT_RETRY_DELAYS`] except in tests.
+    pub retry_delays: Vec<Duration>,
+}
+
+/// Records between progress log lines while a dump file is parsed.
+pub const DEFAULT_PROGRESS_LOG_INTERVAL: usize = 100_000;
+
+/// Resolve `PROGRESS_LOG_INTERVAL`: a positive integer, else the default with a warning.
+pub(crate) fn resolve_progress_log_interval(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_PROGRESS_LOG_INTERVAL,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!("⚠️ PROGRESS_LOG_INTERVAL={v:?} is not a positive integer; using {DEFAULT_PROGRESS_LOG_INTERVAL}");
+                DEFAULT_PROGRESS_LOG_INTERVAL
+            }
+        },
+    }
 }
 
 impl Default for ExtractorConfig {
@@ -25,14 +167,20 @@ impl Default for ExtractorConfig {
             amqp_connection: build_amqp_url("groovemap", "groovemap", "localhost", "5672"),
             periodic_check_days: 15,
             health_port: 8000,
-            max_workers: num_cpus::get(),
+            health_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            trigger_token: None,
             batch_size: 100,
             queue_size: 5000,
-            progress_log_interval: 1000,
+            progress_log_interval: DEFAULT_PROGRESS_LOG_INTERVAL,
             state_save_interval: 5000,
             musicbrainz_root: PathBuf::from("/musicbrainz-data"),
             musicbrainz_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
-            musicbrainz_dump_url: "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string(),
+            musicbrainz_dump_url: DEFAULT_DUMP_URL.to_string(),
+            max_skipped_lines: 0,
+            max_record_drop_percent: DEFAULT_MAX_RECORD_DROP_PERCENT,
+            accept_record_counts_for: None,
+            keep_versions: DEFAULT_KEEP_VERSIONS,
+            retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         }
     }
 }
@@ -50,6 +198,34 @@ fn read_secret(env_var: &str, default: &str) -> Result<String> {
 }
 
 /// Build an AMQP connection URL from its component parts, percent-encoding credentials.
+/// Validates `MUSICBRAINZ_DUMP_URL` and returns it in the one form the downloader joins dump
+/// paths onto: an http or https URL with a host, no query or fragment, and a path ending in
+/// exactly one `/`.
+pub fn parse_dump_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let url = url::Url::parse(trimmed).with_context(|| format!("MUSICBRAINZ_DUMP_URL is not a valid URL: {trimmed:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must be an http or https URL, not {:?}: {trimmed:?}", url.scheme());
+    }
+    if !url.host_str().is_some_and(|host| !host.is_empty()) {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL has no host: {trimmed:?}");
+    }
+    if url.query().is_some() {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must not have a query string: {trimmed:?}");
+    }
+    if url.fragment().is_some() {
+        anyhow::bail!("MUSICBRAINZ_DUMP_URL must not have a fragment: {trimmed:?}");
+    }
+    Ok(with_single_trailing_slash(trimmed))
+}
+
+/// `raw` with its trailing slashes replaced by exactly one, so that a relative path joins onto it
+/// as a directory: `.../json-dumps`, `.../json-dumps/` and `.../json-dumps//` all become
+/// `.../json-dumps/`.
+pub fn with_single_trailing_slash(raw: &str) -> String {
+    format!("{}/", raw.trim().trim_end_matches('/'))
+}
+
 fn build_amqp_url(user: &str, password: &str, host: &str, port: &str) -> String {
     let encoded_user = urlencoding::encode(user);
     let encoded_password = urlencoding::encode(password);
@@ -57,6 +233,21 @@ fn build_amqp_url(user: &str, password: &str, host: &str, port: &str) -> String 
 }
 
 impl ExtractorConfig {
+    /// The time between periodic checks for a new dump (`PERIODIC_CHECK_DAYS`).
+    pub fn periodic_check_interval(&self) -> Duration {
+        Duration::from_secs(self.periodic_check_days * 24 * 60 * 60)
+    }
+
+    /// How long to wait before retrying after `consecutive_failures` failed runs in a row (1 for
+    /// the first). The delay grows with each failure up to the last of `retry_delays`, and is
+    /// never longer than the periodic interval, so a failure never delays the next attempt
+    /// beyond the check that would have run anyway.
+    pub fn retry_delay(&self, consecutive_failures: u32) -> Duration {
+        let index = (consecutive_failures.max(1) as usize - 1).min(self.retry_delays.len().saturating_sub(1));
+        let delay = self.retry_delays.get(index).copied().unwrap_or_else(|| self.periodic_check_interval());
+        delay.min(self.periodic_check_interval())
+    }
+
     /// Load configuration from environment variables.
     pub fn from_env() -> Result<Self> {
         let user = read_secret("RABBITMQ_USERNAME", "groovemap")?;
@@ -67,11 +258,11 @@ impl ExtractorConfig {
 
         let periodic_check_days = std::env::var("PERIODIC_CHECK_DAYS").unwrap_or_else(|_| "15".to_string()).parse::<u64>().unwrap_or(15).max(1);
 
-        let max_workers = std::env::var("MAX_WORKERS")
-            .unwrap_or_else(|_| num_cpus::get().to_string())
-            .parse::<usize>()
-            .unwrap_or_else(|_| num_cpus::get())
-            .max(1);
+        // MAX_WORKERS was parsed but never used: the extractor handles one file at a time, each
+        // through a fixed parser -> batcher -> publisher pipeline, so there is nothing to bound.
+        if std::env::var_os("MAX_WORKERS").is_some() {
+            warn!("⚠️ MAX_WORKERS is set but is no longer a setting; it is ignored. Remove it from the environment.");
+        }
 
         let batch_size = std::env::var("BATCH_SIZE").unwrap_or_else(|_| "100".to_string()).parse::<usize>().unwrap_or(100).max(1);
 
@@ -79,20 +270,47 @@ impl ExtractorConfig {
 
         let musicbrainz_exchange_prefix = std::env::var("MUSICBRAINZ_EXCHANGE_PREFIX").unwrap_or_else(|_| DEFAULT_EXCHANGE_PREFIX.to_string());
 
-        let musicbrainz_dump_url =
-            std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/".to_string());
+        // Validated here, once, so a bad URL stops the service at startup rather than failing
+        // the first download. Every dump URL is then joined onto this one base.
+        let musicbrainz_dump_url = parse_dump_base_url(&std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| DEFAULT_DUMP_URL.to_string()))?;
+
+        // Like the other numbers, an unparsable value falls back to the default. Here that is
+        // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
+        let max_skipped_lines = std::env::var("MUSICBRAINZ_MAX_SKIPPED_LINES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+
+        // An unparsable value falls back to the default rather than to "no limit".
+        let max_record_drop_percent = std::env::var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MAX_RECORD_DROP_PERCENT)
+            .min(100);
+        let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+
+        // An unparsable or zero value falls back to the default: the version just processed is
+        // always kept, so 0 would mean nothing sensible.
+        let keep_versions = std::env::var("MUSICBRAINZ_KEEP_VERSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(DEFAULT_KEEP_VERSIONS);
 
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
+        // An unparsable address falls back to loopback, the safe choice, not to every interface.
+        let health_bind = std::env::var("HEALTH_BIND")
+            .ok()
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let trigger_token = Some(read_secret("TRIGGER_TOKEN", "")?).filter(|t| !t.is_empty());
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
-        let progress_log_interval =
-            std::env::var("PROGRESS_LOG_INTERVAL").unwrap_or_else(|_| "1000".to_string()).parse::<usize>().unwrap_or(1000).max(1);
+        let progress_log_interval = resolve_progress_log_interval(std::env::var("PROGRESS_LOG_INTERVAL").ok().as_deref());
         let state_save_interval = std::env::var("STATE_SAVE_INTERVAL").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
 
         Ok(Self {
             amqp_connection,
             periodic_check_days,
             health_port,
-            max_workers,
+            health_bind,
+            trigger_token,
             batch_size,
             queue_size,
             progress_log_interval,
@@ -100,6 +318,11 @@ impl ExtractorConfig {
             musicbrainz_root,
             musicbrainz_exchange_prefix,
             musicbrainz_dump_url,
+            max_skipped_lines,
+            max_record_drop_percent,
+            accept_record_counts_for,
+            keep_versions,
+            retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
         })
     }
 }

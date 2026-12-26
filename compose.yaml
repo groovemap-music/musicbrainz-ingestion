@@ -1,0 +1,40 @@
+# Set MUSICBRAINZ_INGESTION_IMAGE to ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>
+# (see the README Quick start). There is no :latest tag.
+# Evaluation stack: a RabbitMQ broker with the four exchanges and one queue bound to all
+# of them, plus the published producer image. The producer publishes with `mandatory`, so
+# a run fails on its first message unless a queue is bound; the definitions file does that.
+# Ports are published on loopback only and the credentials are the documented defaults:
+# change them (and RABBITMQ_USERNAME/RABBITMQ_PASSWORD on the producer) before exposing this.
+# Nothing here consumes the queue, so messages accumulate. Run a real consumer, or purge it.
+services:
+  rabbitmq:
+    image: rabbitmq:4-management@sha256:d74949457982b2e9d353f8c983f6b490b3b19b83c75209761c338df4c886fc52
+    environment:
+      RABBITMQ_DEFAULT_USER: groovemap
+      RABBITMQ_DEFAULT_PASS: groovemap
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbitmq_management load_definitions "/etc/rabbitmq/definitions.json"
+    volumes:
+      - ./deploy/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
+    ports:
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+
+  extractor-musicbrainz:
+    image: "${MUSICBRAINZ_INGESTION_IMAGE:?Set MUSICBRAINZ_INGESTION_IMAGE to a digest-pinned musicbrainz-ingestion image}"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      TRIGGER_TOKEN: "${TRIGGER_TOKEN:-}"
+    volumes:
+      - musicbrainz-data:/musicbrainz-data
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  musicbrainz-data:

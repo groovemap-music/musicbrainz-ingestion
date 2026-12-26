@@ -8,17 +8,13 @@ fn test_default_config() {
     assert_eq!(config.periodic_check_days, 15);
     assert_eq!(config.batch_size, 100);
     assert_eq!(config.queue_size, 5000);
-    assert_eq!(config.progress_log_interval, 1000);
+    assert_eq!(config.progress_log_interval, 100_000);
     assert_eq!(config.state_save_interval, 5000);
     assert_eq!(config.health_port, 8000);
+    assert_eq!(config.health_bind, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    assert_eq!(config.trigger_token, None);
     assert_eq!(config.amqp_connection, "amqp://groovemap:groovemap@localhost:5672/%2F");
     assert_eq!(config.musicbrainz_root, PathBuf::from("/musicbrainz-data"));
-}
-
-#[test]
-fn test_default_max_workers() {
-    let config = ExtractorConfig::default();
-    assert_eq!(config.max_workers, num_cpus::get());
 }
 
 #[test]
@@ -70,7 +66,6 @@ fn test_from_env_with_all_settings() {
         env::remove_var("MUSICBRAINZ_ROOT");
         env::remove_var("PERIODIC_CHECK_DAYS");
         env::remove_var("BATCH_SIZE");
-        env::remove_var("MAX_WORKERS");
     }
 
     let config = ExtractorConfig::from_env().unwrap();
@@ -80,14 +75,12 @@ fn test_from_env_with_all_settings() {
         env::set_var("MUSICBRAINZ_ROOT", "/custom/path");
         env::set_var("PERIODIC_CHECK_DAYS", "30");
         env::set_var("BATCH_SIZE", "200");
-        env::set_var("MAX_WORKERS", "8");
     }
 
     let config2 = ExtractorConfig::from_env().unwrap();
     assert_eq!(config2.musicbrainz_root, PathBuf::from("/custom/path"));
     assert_eq!(config2.periodic_check_days, 30);
     assert_eq!(config2.batch_size, 200);
-    assert_eq!(config2.max_workers, 8);
 
     unsafe {
         env::remove_var("RABBITMQ_USERNAME");
@@ -95,7 +88,6 @@ fn test_from_env_with_all_settings() {
         env::remove_var("MUSICBRAINZ_ROOT");
         env::remove_var("PERIODIC_CHECK_DAYS");
         env::remove_var("BATCH_SIZE");
-        env::remove_var("MAX_WORKERS");
     }
 }
 
@@ -134,21 +126,13 @@ fn test_from_env_invalid_batch_size() {
 }
 
 #[test]
-fn test_from_env_invalid_max_workers() {
-    // Test parse logic directly since env vars have race conditions
-    let invalid_str = "invalid";
-    let result = invalid_str.parse::<usize>().unwrap_or_else(|_| num_cpus::get());
-    assert_eq!(result, num_cpus::get()); // Should use default
-}
-
-#[test]
 #[serial]
 fn test_from_env_fixed_values() {
     let config = ExtractorConfig::from_env().unwrap();
 
     // These should always be fixed for drop-in compatibility
     assert_eq!(config.queue_size, 5000);
-    assert_eq!(config.progress_log_interval, 1000);
+    assert_eq!(config.progress_log_interval, 100_000);
     assert_eq!(config.state_save_interval, 5000);
     assert_eq!(config.health_port, 8000);
 }
@@ -246,4 +230,220 @@ fn test_from_env_secret_file_with_whitespace() {
     unsafe {
         env::remove_var("RABBITMQ_PASSWORD_FILE");
     }
+}
+
+#[test]
+#[serial]
+fn test_from_env_max_skipped_lines_defaults_to_zero() {
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
+    }
+    assert_eq!(ExtractorConfig::default().max_skipped_lines, 0);
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 0);
+}
+
+#[test]
+#[serial]
+fn test_from_env_max_skipped_lines_reads_the_limit_and_falls_back_to_strict() {
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "25");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 25);
+
+    // An unparsable value falls back to the default, which is also the strictest limit, so a
+    // typo can only fail files, never tolerate lost records.
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "-1");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 0);
+
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
+    }
+}
+
+#[test]
+#[serial]
+fn test_from_env_record_floor_defaults() {
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT");
+        env::remove_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS");
+    }
+    for config in [ExtractorConfig::default(), ExtractorConfig::from_env().unwrap()] {
+        assert_eq!(config.max_record_drop_percent, 10);
+        assert_eq!(config.accept_record_counts_for, None, "no version's low counts are accepted unless one is named");
+    }
+}
+
+#[test]
+#[serial]
+fn test_from_env_record_floor_reads_the_limit_and_the_accepted_version() {
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", " 25 ");
+        env::set_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", " 20260101-000001 ");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    assert_eq!(config.max_record_drop_percent, 25);
+    assert_eq!(config.accept_record_counts_for.as_deref(), Some("20260101-000001"));
+
+    // Past 100 is capped; an unparsable value falls back to the default, never to "no limit";
+    // an empty override names no version.
+    for (value, expected) in [("250", 100), ("-1", 10), ("ten", 10)] {
+        unsafe {
+            env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", value);
+        }
+        assert_eq!(ExtractorConfig::from_env().unwrap().max_record_drop_percent, expected, "{value}");
+    }
+    unsafe {
+        env::set_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "  ");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().accept_record_counts_for, None);
+
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT");
+        env::remove_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS");
+    }
+}
+
+/// A failed run is retried after minutes, then hours: 5 min, 15 min, 1 h, 3 h, then every 6 h.
+#[test]
+fn test_retry_delay_backs_off_from_minutes_to_hours() {
+    let config = ExtractorConfig::default();
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let expected = [
+        (0, minutes(5)),
+        (1, minutes(5)),
+        (2, minutes(15)),
+        (3, minutes(60)),
+        (4, minutes(180)),
+        (5, minutes(360)),
+        (40, minutes(360)),
+    ];
+    for (failures, delay) in expected {
+        assert_eq!(config.retry_delay(failures), delay, "after {failures} failure(s)");
+    }
+}
+
+/// A retry never waits longer than the next periodic check would have.
+#[test]
+fn test_retry_delay_never_exceeds_the_periodic_interval() {
+    let config = ExtractorConfig {
+        periodic_check_days: 1,
+        retry_delays: vec![std::time::Duration::from_secs(3 * 24 * 60 * 60)],
+        ..ExtractorConfig::default()
+    };
+    assert_eq!(config.retry_delay(1), config.periodic_check_interval());
+    assert_eq!(config.periodic_check_interval(), std::time::Duration::from_secs(24 * 60 * 60));
+
+    // With no delays configured a failure falls back to the periodic interval.
+    let config = ExtractorConfig { retry_delays: Vec::new(), ..ExtractorConfig::default() };
+    assert_eq!(config.retry_delay(1), config.periodic_check_interval());
+}
+
+#[test]
+#[serial]
+fn test_keep_versions_defaults_to_one_and_ignores_bad_values() {
+    assert_eq!(ExtractorConfig::default().keep_versions, 1);
+    for (value, expected) in [("3", 3), (" 2 ", 2), ("0", 1), ("many", 1), ("-1", 1)] {
+        unsafe {
+            env::set_var("MUSICBRAINZ_KEEP_VERSIONS", value);
+        }
+        assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, expected, "MUSICBRAINZ_KEEP_VERSIONS={value:?}");
+    }
+    unsafe {
+        env::remove_var("MUSICBRAINZ_KEEP_VERSIONS");
+    }
+}
+
+#[test]
+fn test_progress_log_interval_resolution() {
+    assert_eq!(resolve_progress_log_interval(None), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("250")), 250);
+    assert_eq!(resolve_progress_log_interval(Some(" 7 ")), 7);
+    // 0, negatives and junk are not valid intervals: default, not 1 and not a silent change.
+    assert_eq!(resolve_progress_log_interval(Some("0")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("-5")), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("often")), 100_000);
+}
+
+#[test]
+#[serial]
+fn test_from_env_reads_progress_log_interval() {
+    unsafe {
+        env::set_var("PROGRESS_LOG_INTERVAL", "42");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    unsafe {
+        env::remove_var("PROGRESS_LOG_INTERVAL");
+    }
+    assert_eq!(config.progress_log_interval, 42);
+}
+
+#[test]
+fn test_max_workers_is_not_a_documented_setting() {
+    assert!(ENV_SETTINGS.iter().all(|s| s.name != "MAX_WORKERS"));
+    assert!(!include_str!("../../README.md").contains("`MAX_WORKERS` |"));
+}
+
+#[test]
+fn test_parse_dump_base_url_normalises_trailing_slashes() {
+    let expected = "http://127.0.0.1:54224/json-dumps/";
+    for raw in [
+        "http://127.0.0.1:54224/json-dumps",
+        "http://127.0.0.1:54224/json-dumps/",
+        "http://127.0.0.1:54224/json-dumps//",
+        "  http://127.0.0.1:54224/json-dumps  ",
+    ] {
+        assert_eq!(parse_dump_base_url(raw).unwrap(), expected, "input {raw:?}");
+    }
+}
+
+#[test]
+fn test_parse_dump_base_url_keeps_a_bare_host_as_root() {
+    assert_eq!(parse_dump_base_url("https://mirror.example.org").unwrap(), "https://mirror.example.org/");
+    assert_eq!(parse_dump_base_url("https://mirror.example.org/").unwrap(), "https://mirror.example.org/");
+}
+
+#[test]
+fn test_parse_dump_base_url_rejects_invalid_urls() {
+    for raw in [
+        "",
+        "not a url",
+        "ftp://mirror.example.org/json-dumps/",
+        "file:///var/dumps/",
+        "http://",
+        "http://127.0.0.1:54224/json-dumps/?page=2",
+        "http://127.0.0.1:54224/json-dumps/#latest",
+        "http://127.0.0.1:54224/json-dumps/?",
+    ] {
+        let err = parse_dump_base_url(raw).expect_err(raw);
+        assert!(err.to_string().contains("MUSICBRAINZ_DUMP_URL"), "{raw:?}: {err}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_from_env_rejects_invalid_dump_url_at_startup() {
+    unsafe {
+        std::env::set_var("MUSICBRAINZ_DUMP_URL", "ftp://mirror.example.org/json-dumps/");
+    }
+    let err = ExtractorConfig::from_env().expect_err("a non-http dump URL must fail startup").to_string();
+    unsafe {
+        std::env::remove_var("MUSICBRAINZ_DUMP_URL");
+    }
+    assert!(err.contains("http or https"), "{err}");
+}
+
+#[test]
+#[serial]
+fn test_from_env_normalises_dump_url_without_trailing_slash() {
+    unsafe {
+        std::env::set_var("MUSICBRAINZ_DUMP_URL", "http://127.0.0.1:54224/json-dumps");
+    }
+    let config = ExtractorConfig::from_env().unwrap();
+    unsafe {
+        std::env::remove_var("MUSICBRAINZ_DUMP_URL");
+    }
+    assert_eq!(config.musicbrainz_dump_url, "http://127.0.0.1:54224/json-dumps/");
 }

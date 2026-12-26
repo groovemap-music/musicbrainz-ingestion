@@ -11,8 +11,8 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import check_image_build
 import verify_automation_pin
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -170,7 +170,7 @@ require("musicbrainz_file_path" in state_marker_source, "MusicBrainz state-marke
 contract_path = ROOT / "contracts" / "catalog-events" / "v1" / "contract.json"
 contract_digest = hashlib.sha256(contract_path.read_bytes()).hexdigest()
 require(
-    contract_digest == "131d7e5b6ca4ae46298f0ae8c2bceeb7c0b55c6594534bca9c37d63db7aa9d32",
+    contract_digest == "b56cc3857f6a9c2e8dd21ca05c95ad11b730e2edd4c2deeda7090bc906d25880",
     "versioned MusicBrainz event contract bytes changed",
 )
 
@@ -283,7 +283,23 @@ check_dependencies = re.search(r"^check:\s*(.+)$", justfile, re.MULTILINE)
 require(check_dependencies is not None, "check recipe is missing")
 for unsafe_recipe in ("audit", "image", "release-dry-run", "history-rehearsal"):
     require(unsafe_recipe not in check_dependencies.group(1).split(), f"check must not include {unsafe_recipe}")
+require("unused-deps" in check_dependencies.group(1).split(), "check must run the unused-dependency gate")
+require(
+    re.search(r'^cargo_machete_tool := "cargo:cargo-machete@\d+\.\d+\.\d+"$', justfile, re.MULTILINE) is not None,
+    "cargo-machete must be pinned to an exact version",
+)
+require(
+    "CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features --locked" in justfile,
+    "unused-deps must make cargo's unused_dependencies warning fatal",
+)
 rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
 require("llvm-tools-preview" in rust_toolchain, "the pinned Rust toolchain must install coverage support noninteractively")
+
+# The image builder compiles with rust-toolchain.toml's exact channel (by digest), and its version
+# label comes from Cargo.toml. See scripts/check_image_build.py.
+image_build_problems = check_image_build.violations(
+    (ROOT / "Dockerfile").read_text(encoding="utf-8"), rust_toolchain, justfile
+)
+require(not image_build_problems, "image build: " + "; ".join(image_build_problems))
 
 print("repository boundary and metadata checks passed")

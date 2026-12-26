@@ -92,7 +92,6 @@ async fn test_message_batcher_basic() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -144,7 +143,6 @@ async fn test_message_batcher_respects_batch_size() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -188,7 +186,6 @@ async fn test_message_batcher_timeout_flush() {
             data: serde_json::json!({ "test": format!("test{}", i) }),
             id: i.to_string(),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -406,13 +403,8 @@ async fn test_message_batcher_triggers_state_save() {
     // state_save_interval = 5, send exactly 5 messages to trigger a save
     let save_interval = 5usize;
     for i in 0..save_interval {
-        let message = DataMessage {
-            id: i.to_string(),
-            sha256: format!("hash{i}"),
-            data: serde_json::json!({}),
-            dump_version: "20260101".to_string(),
-            raw_xml: None,
-        };
+        let message =
+            DataMessage { id: i.to_string(), sha256: format!("hash{i}"), data: serde_json::json!({}), dump_version: "20260101".to_string() };
         parse_sender.send(message).await.unwrap();
     }
     drop(parse_sender);
@@ -545,7 +537,6 @@ async fn test_message_batcher_multiple_batch_sizes() {
             sha256: format!("sha{}", i),
             data: serde_json::json!({ "test": format!("test{}", i) }),
             dump_version: "20260101".to_string(),
-            raw_xml: None,
         };
         parse_sender.send(message).await.unwrap();
     }
@@ -690,46 +681,6 @@ fn test_initial_run_outcome_shutdown_is_not_failure() {
     assert!(initial_run_outcome(true, false, "MusicBrainz").is_ok());
 }
 
-// ── shutdown-flag monitor tests ────────────────────────────
-
-/// A long MusicBrainz run must not lose SIGTERM/SIGINT delivered between files.
-/// `spawn_shutdown_flag_monitor` converts the one-shot `Notify` into a pollable flag and must flip
-/// its `AtomicBool` when the `Notify` fires, so processing code can observe a shutdown between
-/// files without consuming the signal the outer `select!` needs.
-#[tokio::test]
-async fn test_spawn_shutdown_flag_monitor_flips_on_notify() {
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let flag = spawn_shutdown_flag_monitor(shutdown.clone());
-
-    assert!(!flag.load(Ordering::SeqCst), "flag starts clear");
-
-    // notify_waiters() wakes only currently-parked waiters and stores no permit, so retry until
-    // the monitor task has parked and observed the signal (or fail after a bounded wait).
-    let mut fired = false;
-    for _ in 0..200 {
-        shutdown.notify_waiters();
-        tokio::task::yield_now().await;
-        if flag.load(Ordering::SeqCst) {
-            fired = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-
-    assert!(fired, "monitor must set the shutdown flag once the Notify fires");
-}
-
-/// The flag stays clear until the signal actually fires — a spurious early poll must not report a
-/// shutdown, otherwise the first file would be skipped on every run.
-#[tokio::test]
-async fn test_spawn_shutdown_flag_monitor_stays_clear_without_signal() {
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let flag = spawn_shutdown_flag_monitor(shutdown);
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    assert!(!flag.load(Ordering::SeqCst), "flag must remain clear until shutdown fires");
-}
-
 // ── wait_for_trigger tests ──────────────────────────────────────────
 
 #[tokio::test(start_paused = true)]
@@ -802,67 +753,14 @@ async fn test_wait_for_trigger_only_fires_once() {
 
 // ── extraction_status field in ExtractorState ────────────────────────
 
+// The transitions themselves (Running during a run, Completed or Failed at its end, Waiting
+// while the loop parks, Failed kept through the wait) are asserted on the real pipeline in
+// src/musicbrainz/tests/pipeline_tests.rs.
+
 #[test]
 fn test_extractor_state_default_extraction_status() {
     let state = ExtractorState::default();
     assert_eq!(state.extraction_status, ExtractionStatus::Idle);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_to_running() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does at startup
-    {
-        let mut s = state.write().await;
-        s.extraction_progress = ExtractionProgress::default();
-        s.last_extraction_time.clear();
-        s.completed_files.clear();
-        s.active_connections.clear();
-        s.error_count = 0;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Running);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_completed_on_success() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does on success
-    {
-        let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-    {
-        let mut s = state.write().await;
-        let success = true;
-        s.extraction_status = if success { ExtractionStatus::Completed } else { ExtractionStatus::Failed };
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Completed);
-}
-
-#[tokio::test]
-async fn test_extraction_status_set_failed_on_error() {
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Simulate what process_musicbrainz_data does on failure
-    {
-        let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Running;
-    }
-    {
-        let mut s = state.write().await;
-        let success = false;
-        s.extraction_status = if success { ExtractionStatus::Completed } else { ExtractionStatus::Failed };
-    }
-
-    let s = state.read().await;
-    assert_eq!(s.extraction_status, ExtractionStatus::Failed);
 }
 
 #[test]
@@ -874,28 +772,16 @@ fn test_extraction_status_as_str_all_variants() {
     assert_eq!(ExtractionStatus::Failed.as_str(), "failed");
 }
 
-#[tokio::test]
-async fn test_completed_transitions_to_waiting_in_loop() {
-    // Simulates the run_*_loop transition block: Completed → Waiting, Failed stays Failed.
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-
-    // Case 1: Completed transitions to Waiting
-    state.write().await.extraction_status = ExtractionStatus::Completed;
-    {
-        let mut s = state.write().await;
-        if s.extraction_status == ExtractionStatus::Completed {
-            s.extraction_status = ExtractionStatus::Waiting;
-        }
+/// Every recorded error is counted; only the newest `MAX_PHASE_ERRORS` messages are kept.
+#[test]
+fn test_record_error_counts_every_error_and_keeps_the_newest_messages() {
+    let mut state = ExtractorState::default();
+    for n in 0..MAX_PHASE_ERRORS + 3 {
+        state.record_error(format!("error {n}"));
     }
-    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Waiting);
 
-    // Case 2: Failed does NOT transition — failure signal is preserved through the sleep
-    state.write().await.extraction_status = ExtractionStatus::Failed;
-    {
-        let mut s = state.write().await;
-        if s.extraction_status == ExtractionStatus::Completed {
-            s.extraction_status = ExtractionStatus::Waiting;
-        }
-    }
-    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
+    assert_eq!(state.error_count, (MAX_PHASE_ERRORS + 3) as u64);
+    assert_eq!(state.recent_errors.len(), MAX_PHASE_ERRORS);
+    assert_eq!(state.recent_errors.front(), Some(&"error 3".to_string()));
+    assert_eq!(state.recent_errors.back(), Some(&format!("error {}", MAX_PHASE_ERRORS + 2)));
 }

@@ -112,7 +112,6 @@ fn test_message_serialization_data() {
         sha256: "abc".to_string(),
         data: serde_json::json!({"key": "value"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let message = Message::Data(data_msg);
@@ -130,8 +129,13 @@ fn test_message_serialization_data() {
 
 #[test]
 fn test_message_serialization_file_complete() {
-    let file_complete_msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 100, file: "test.xml".to_string() };
+    let file_complete_msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 100,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_complete_msg.clone());
     let serialized = serde_json::to_vec(&message).unwrap();
@@ -183,6 +187,7 @@ fn test_extraction_complete_message_roundtrip() {
         timestamp: chrono::Utc::now(),
         started_at: chrono::Utc::now(),
         record_counts: record_counts.clone(),
+        skipped_line_counts: Default::default(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -226,6 +231,7 @@ fn test_file_complete_message_serialization_format() {
         timestamp: chrono::Utc::now(),
         total_processed: 42,
         file: "artist.jsonl.xz".to_string(),
+        skipped_lines: 0,
     };
 
     let message = Message::FileComplete(file_complete_msg);
@@ -246,7 +252,6 @@ fn test_data_message_serialization_format() {
         sha256: "deadbeef".to_string(),
         data: serde_json::json!({"name": "Test Artist"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let message = Message::Data(data_msg);
@@ -429,4 +434,91 @@ fn test_message_properties_carry_the_trace_context() {
     // The rest of the contract is untouched by the injection.
     assert_eq!(properties.delivery_mode(), &Some(2));
     assert_eq!(properties.content_type().as_ref().expect("content_type").as_str(), "application/json");
+}
+
+/// A `tracing` writer that collects every formatted event, so a test can read the log line a
+/// caller would see.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A refused connection must be logged with its cause ("refused"), not only the outermost
+/// context ("Failed to establish AMQP connection"), and never with the URL's password.
+#[tokio::test(start_paused = true)]
+async fn test_refused_amqp_connection_logs_its_cause_without_the_password() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let url = format!("amqp://user:s3cr3t-pass@127.0.0.1:{port}/");
+    let err = match MessageQueue::new(&url, 2, "groovemap-musicbrainz").await {
+        Ok(_) => panic!("nothing listens on port {port}"),
+        Err(err) => err,
+    };
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("Failed to connect to AMQP (attempt 1/2)"), "the retry warning is logged: {text}");
+    assert!(text.to_lowercase().contains("refused"), "the log names the cause: {text}");
+    assert!(!text.contains("s3cr3t-pass"), "the password must never be logged: {text}");
+    assert!(!format!("{err:#}").contains("s3cr3t-pass"), "the returned error must not carry the password: {err:#}");
+}
+
+fn data_message(id: &str) -> DataMessage {
+    DataMessage { id: id.to_string(), sha256: "0".repeat(64), data: serde_json::json!({"id": id}), dump_version: "20260101".to_string() }
+}
+
+/// A batch is confirmed one message at a time. A nack (or any failed confirm) stops the batch
+/// there, and the error carries the number confirmed before it: the nacked message and the
+/// ones after it are not published.
+#[tokio::test]
+async fn test_publish_each_counts_only_messages_confirmed_before_a_nack() {
+    let sent = std::sync::Mutex::new(0usize);
+    let messages = (0..5).map(|n| data_message(&format!("m{n}"))).collect();
+
+    let error = publish_each(messages, |_payload| {
+        let attempt = {
+            let mut sent = sent.lock().unwrap();
+            *sent += 1;
+            *sent
+        };
+        async move {
+            if attempt == 3 {
+                check_confirmation("groovemap-musicbrainz-releases", false, None)
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.confirmed, 2);
+    assert_eq!(*sent.lock().unwrap(), 3, "nothing is sent after the nacked message");
+    assert!(format!("{error:#}").contains("not acknowledged"), "{error:#}");
+}
+
+#[tokio::test]
+async fn test_publish_each_confirms_a_whole_batch() {
+    let messages = (0..3).map(|n| data_message(&format!("m{n}"))).collect();
+    assert!(publish_each(messages, |_payload| async { Ok(()) }).await.is_ok());
 }

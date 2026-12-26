@@ -10,7 +10,6 @@ fn test_data_message_serialization() {
         sha256: "abc123".to_string(),
         data: json!({"name": "Test Artist"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let serialized = serde_json::to_string(&message).unwrap();
@@ -36,6 +35,7 @@ fn test_file_complete_message_serialization() {
         timestamp: chrono::Utc::now(),
         total_processed: 100,
         file: "test.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let serialized = serde_json::to_string(&message).unwrap();
@@ -46,13 +46,8 @@ fn test_file_complete_message_serialization() {
 
 #[test]
 fn test_message_enum_data_variant() {
-    let data_msg = DataMessage {
-        id: "123".to_string(),
-        sha256: "abc".to_string(),
-        data: json!({"test": "value"}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let data_msg =
+        DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: json!({"test": "value"}), dump_version: "20260101".to_string() };
 
     let message = Message::Data(data_msg);
     let serialized = serde_json::to_string(&message).unwrap();
@@ -62,8 +57,13 @@ fn test_message_enum_data_variant() {
 
 #[test]
 fn test_message_enum_file_complete_variant() {
-    let fc_msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 50, file: "test.xml".to_string() };
+    let fc_msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 50,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(fc_msg);
     let serialized = serde_json::to_string(&message).unwrap();
@@ -78,7 +78,6 @@ fn test_message_serialization_round_trip() {
         sha256: "test-sha".to_string(),
         data: json!({"field": "value"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let message = Message::Data(data_msg);
@@ -105,13 +104,7 @@ fn test_data_message_with_complex_data() {
         "array": [1, 2, 3]
     });
 
-    let message = DataMessage {
-        id: "complex".to_string(),
-        sha256: "hash".to_string(),
-        data: complex_data,
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let message = DataMessage { id: "complex".to_string(), sha256: "hash".to_string(), data: complex_data, dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: DataMessage = serde_json::from_str(&serialized).unwrap();
@@ -126,7 +119,8 @@ fn test_file_complete_message_timestamp() {
     use chrono::Utc;
 
     let now = Utc::now();
-    let message = FileCompleteMessage { data_type: "test".to_string(), timestamp: now, total_processed: 42, file: "file.xml".to_string() };
+    let message =
+        FileCompleteMessage { data_type: "test".to_string(), timestamp: now, total_processed: 42, file: "file.xml".to_string(), skipped_lines: 0 };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: FileCompleteMessage = serde_json::from_str(&serialized).unwrap();
@@ -138,8 +132,7 @@ fn test_file_complete_message_timestamp() {
 
 #[test]
 fn test_message_type_tag() {
-    let data_msg =
-        DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string(), raw_xml: None };
+    let data_msg = DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string() };
 
     let message = Message::Data(data_msg);
     let json_value = serde_json::to_value(&message).unwrap();
@@ -155,7 +148,6 @@ fn test_data_message_flattened_data() {
         sha256: "abc".to_string(),
         data: json!({"custom_field": "custom_value"}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let json_value = serde_json::to_value(&message).unwrap();
@@ -200,14 +192,18 @@ fn test_data_type_from_str() {
 #[test]
 fn test_message_enum_tagged() {
     // Test that Message enum uses tagged format
-    let data_msg =
-        DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: json!({}), dump_version: "20260101".to_string(), raw_xml: None };
+    let data_msg = DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: json!({}), dump_version: "20260101".to_string() };
     let message = Message::Data(data_msg);
     let json_str = serde_json::to_string(&message).unwrap();
     assert!(json_str.contains("\"type\":\"data\""));
 
-    let fc_msg =
-        FileCompleteMessage { data_type: "test".to_string(), timestamp: chrono::Utc::now(), total_processed: 1, file: "test.xml".to_string() };
+    let fc_msg = FileCompleteMessage {
+        data_type: "test".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 1,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
     let message = Message::FileComplete(fc_msg);
     let json_str = serde_json::to_string(&message).unwrap();
     assert!(json_str.contains("\"type\":\"file_complete\""));
@@ -215,8 +211,7 @@ fn test_message_enum_tagged() {
 
 #[test]
 fn test_data_message_with_empty_data() {
-    let message =
-        DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: json!({}), dump_version: "20260101".to_string(), raw_xml: None };
+    let message = DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: json!({}), dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: DataMessage = serde_json::from_str(&serialized).unwrap();
@@ -233,6 +228,7 @@ fn test_file_complete_message_serialization_fields() {
         timestamp: chrono::Utc::now(),
         total_processed: 999,
         file: "test_file.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let json_value = serde_json::to_value(&msg).unwrap();
@@ -256,13 +252,8 @@ fn test_data_message_large_data() {
         }
     });
 
-    let message = DataMessage {
-        id: "large_test".to_string(),
-        sha256: "hash123".to_string(),
-        data: large_data.clone(),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    };
+    let message =
+        DataMessage { id: "large_test".to_string(), sha256: "hash123".to_string(), data: large_data.clone(), dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: DataMessage = serde_json::from_str(&serialized).unwrap();
@@ -279,27 +270,9 @@ fn test_data_message_large_data() {
 #[test]
 fn test_message_batch_serialization() {
     let messages = [
-        DataMessage {
-            id: "1".to_string(),
-            sha256: "hash1".to_string(),
-            data: json!({"field": "value1"}),
-            dump_version: "20260101".to_string(),
-            raw_xml: None,
-        },
-        DataMessage {
-            id: "2".to_string(),
-            sha256: "hash2".to_string(),
-            data: json!({"field": "value2"}),
-            dump_version: "20260101".to_string(),
-            raw_xml: None,
-        },
-        DataMessage {
-            id: "3".to_string(),
-            sha256: "hash3".to_string(),
-            data: json!({"field": "value3"}),
-            dump_version: "20260101".to_string(),
-            raw_xml: None,
-        },
+        DataMessage { id: "1".to_string(), sha256: "hash1".to_string(), data: json!({"field": "value1"}), dump_version: "20260101".to_string() },
+        DataMessage { id: "2".to_string(), sha256: "hash2".to_string(), data: json!({"field": "value2"}), dump_version: "20260101".to_string() },
+        DataMessage { id: "3".to_string(), sha256: "hash3".to_string(), data: json!({"field": "value3"}), dump_version: "20260101".to_string() },
     ];
 
     // Serialize batch
@@ -334,7 +307,6 @@ fn test_message_size_estimation() {
             "members": vec!["member1", "member2", "member3"],
         }),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let serialized = serde_json::to_vec(&Message::Data(message)).unwrap();
@@ -344,8 +316,13 @@ fn test_message_size_estimation() {
 
 #[test]
 fn test_file_complete_message_with_zero_processed() {
-    let msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 0, file: "empty.xml".to_string() };
+    let msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 0,
+        file: "empty.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     let deserialized: FileCompleteMessage = serde_json::from_str(&serialized).unwrap();
@@ -360,6 +337,7 @@ fn test_file_complete_message_with_large_count() {
         timestamp: chrono::Utc::now(),
         total_processed: 1_000_000_000, // 1 billion
         file: "large.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();
@@ -386,4 +364,25 @@ fn test_contract_data_fixtures_carry_dump_version_matching_extraction_complete()
         let wire = serde_json::to_value(Message::Data(message)).unwrap();
         assert_eq!(wire["dump_version"], version.as_str(), "{entity} round trip");
     }
+}
+
+/// The generated control-event fixtures carry the skipped-line fields under the names the
+/// bindings publish, and the producer's own message types round-trip them.
+#[test]
+fn test_contract_control_fixtures_carry_skipped_line_counts() {
+    use extractor::generated::catalog_contract::{SKIPPED_LINE_COUNTS_FIELD, SKIPPED_LINES_FIELD};
+    use extractor::types::ExtractionCompleteMessage;
+
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts/catalog-events/v1/fixtures");
+    let read = |name: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(fixtures.join(name)).unwrap()).unwrap() };
+
+    let file_fixture = read("file-complete.json");
+    assert!(file_fixture[SKIPPED_LINES_FIELD].is_u64());
+    let file: FileCompleteMessage = serde_json::from_value(file_fixture.clone()).unwrap();
+    assert_eq!(serde_json::to_value(Message::FileComplete(file)).unwrap(), file_fixture);
+
+    let extraction_fixture = read("extraction-complete.json");
+    assert!(extraction_fixture[SKIPPED_LINE_COUNTS_FIELD].is_object());
+    let extraction: ExtractionCompleteMessage = serde_json::from_value(extraction_fixture.clone()).unwrap();
+    assert_eq!(serde_json::to_value(Message::ExtractionComplete(extraction)).unwrap(), extraction_fixture);
 }

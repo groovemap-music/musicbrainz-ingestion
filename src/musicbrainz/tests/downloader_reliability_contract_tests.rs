@@ -18,7 +18,7 @@ fn downloader_with_read_timeout(output_directory: PathBuf, base_url: String, rea
         read_timeout,
     })
     .unwrap();
-    MbDownloader { output_directory, base_url, client }
+    MbDownloader { output_directory, base_url, client, shutdown: CancellationToken::new() }
 }
 
 fn entity_tar_xz(entity: &str, content: &[u8]) -> Vec<u8> {
@@ -192,7 +192,7 @@ async fn resume_skips_published_entity_but_restarts_leftover_tmp_entity() {
     let downloader = MbDownloader::new(temp_dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(found) if found == version));
+    assert!(matches!(result, MbDownloadResult::Downloaded(found, _) if found == version));
     assert_eq!(std::fs::read(version_dir.join("artist.jsonl.xz")).unwrap(), b"already verified");
     assert!(!version_dir.join("label.jsonl.xz.tmp").exists());
     for entity in ["label", "release-group", "release"] {
@@ -238,4 +238,109 @@ async fn checksum_or_http_exhaustion_preserves_cause_and_never_publishes() {
     let http_chain = format!("{http_error:#}");
     assert!(http_chain.contains("HTTP error downloading label"), "missing entity context: {http_chain}");
     assert!(http_chain.contains("500 Internal Server Error"), "missing HTTP root cause: {http_chain}");
+}
+
+/// A stop request in the middle of an entity body ends the download at once: no retry, no
+/// published or staging file, and a `DownloadInterrupted` error the caller can tell apart from a
+/// failure. Before the fix the shutdown flag was only checked before and after the whole
+/// download, so a SIGTERM waited out a multi-hour transfer (or here, the read timeout and every
+/// retry).
+#[tokio::test]
+async fn shutdown_mid_body_stops_at_once_without_retry_or_partial_file() {
+    let body = entity_tar_xz("artist", &b"{\"id\":\"x\"}\n".repeat(50_000));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request_count = Arc::new(Mutex::new(0_usize));
+    let captured_count = request_count.clone();
+    let (body_started_tx, body_started_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        *captured_count.lock().await += 1;
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(&body[..body.len() / 2]).await.unwrap();
+        socket.flush().await.unwrap();
+        let _ = body_started_tx.send(());
+        // Hold the connection open, mid-body, for far longer than the test may take.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(socket);
+    });
+
+    let temp_dir = TempDir::new().unwrap();
+    let out_path = temp_dir.path().join("artist.jsonl.xz");
+    let shutdown = CancellationToken::new();
+    let downloader = downloader_with_read_timeout(temp_dir.path().to_path_buf(), format!("http://{address}/"), Duration::from_secs(30))
+        .with_shutdown(shutdown.clone());
+
+    let download = tokio::spawn(async move {
+        downloader
+            .stream_download_verify_extract(&format!("http://{address}/artist.tar.xz"), "artist", &"0".repeat(64), &out_path)
+            .await
+    });
+    body_started_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopped_at = Instant::now();
+    shutdown.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), download).await.expect("download kept running after shutdown").unwrap();
+    server.abort();
+
+    let error = result.unwrap_err();
+    assert!(error.is::<DownloadInterrupted>(), "expected DownloadInterrupted, got: {error:#}");
+    assert!(stopped_at.elapsed() < Duration::from_secs(2), "stop took {:?}", stopped_at.elapsed());
+    assert_eq!(*request_count.lock().await, 1, "a shutdown must not be retried");
+    let out_path = temp_dir.path().join("artist.jsonl.xz");
+    assert!(!out_path.exists(), "an interrupted entity must never be published");
+    assert!(!tmp_download_path(&out_path).exists(), "an interrupted entity must not leave its staging file");
+}
+
+/// A stop request during a server-requested rate-limit wait (the polite client honours
+/// Retry-After for up to 30 minutes) ends the download without waiting it out.
+#[tokio::test]
+async fn shutdown_during_rate_limit_wait_stops_at_once() {
+    let mut server = mockito::Server::new_async().await;
+    let _throttled = server.mock("GET", "/").with_status(429).with_header("Retry-After", "3600").create_async().await;
+    let client = PoliteClient::new(PoliteConfig {
+        min_gap: Duration::ZERO,
+        max_retry_after: Duration::from_secs(3600),
+        max_throttle_retries: 3,
+        request_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let temp_dir = TempDir::new().unwrap();
+    let shutdown = CancellationToken::new();
+    let downloader =
+        MbDownloader { output_directory: temp_dir.path().to_path_buf(), base_url: format!("{}/", server.url()), client, shutdown: shutdown.clone() };
+
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shutdown.cancel();
+    });
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), downloader.download_latest())
+        .await
+        .expect("rate-limit wait outlived the shutdown");
+    stopper.await.unwrap();
+
+    let error = result.unwrap_err();
+    assert!(error.is::<DownloadInterrupted>(), "expected DownloadInterrupted, got: {error:#}");
+    assert!(started.elapsed() < Duration::from_secs(2), "stop took {:?}", started.elapsed());
+}
+
+/// A download never starts once shutdown has been requested.
+#[tokio::test]
+async fn already_cancelled_shutdown_makes_no_request() {
+    let mut server = mockito::Server::new_async().await;
+    let index = server.mock("GET", "/").with_status(200).expect(0).create_async().await;
+    let temp_dir = TempDir::new().unwrap();
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let downloader = MbDownloader::new(temp_dir.path().to_path_buf(), format!("{}/", server.url())).with_shutdown(shutdown);
+
+    let error = downloader.download_latest().await.unwrap_err();
+
+    assert!(error.is::<DownloadInterrupted>(), "expected DownloadInterrupted, got: {error:#}");
+    index.assert_async().await;
 }

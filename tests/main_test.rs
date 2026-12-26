@@ -45,13 +45,6 @@ fn test_lapin_level_selection() {
     }
 }
 
-#[tokio::test]
-async fn test_ascii_art_generation() {
-    let main_source = include_str!("../src/main.rs");
-    assert!(main_source.contains("musicbrainz-ingestion"));
-    assert!(main_source.contains("print_ascii_art"));
-}
-
 #[test]
 fn test_environment_variable_defaults() {
     // Test that environment variables have sensible defaults
@@ -68,14 +61,50 @@ fn test_environment_variable_defaults() {
     assert!(!force_reprocess);
 }
 
-#[test]
-fn test_filter_format() {
-    // Test that the tracing filter is formatted correctly
-    let rust_level = "info";
-    let lapin_level = "warn";
-    let filter = format!("extractor={},lapin={}", rust_level, lapin_level);
+/// Run the real binary with a clean environment plus `envs`, and return (exit code, stdout).
+/// Only for paths that exit on their own, before any network or broker access.
+fn run_binary(envs: &[(&str, &str)]) -> (Option<i32>, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_musicbrainz-ingestion"))
+        .env_clear()
+        .envs(envs.iter().copied())
+        .output()
+        .expect("failed to run the musicbrainz-ingestion binary");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.code(), text)
+}
 
-    assert_eq!(filter, "extractor=info,lapin=warn");
+#[test]
+fn test_binary_logs_configuration_error_before_exiting() {
+    // A bad secret path is fatal. The process must say why on its way out, not exit 1
+    // with only the banner: main.rs logs under its own target, which the filter must enable.
+    let (code, output) = run_binary(&[("RABBITMQ_PASSWORD_FILE", "/nonexistent/secret")]);
+
+    assert_eq!(code, Some(1), "expected exit 1, output:\n{output}");
+    assert!(
+        output.contains("❌ Configuration error: Cannot read secret file for RABBITMQ_PASSWORD"),
+        "configuration error missing from output:\n{output}"
+    );
+    assert!(output.contains("\"logger\":\"musicbrainz_ingestion\""), "no log line from the binary's own target:\n{output}");
+}
+
+#[test]
+fn test_binary_logs_its_own_info_lines() {
+    // Info-level lines from main.rs (here the trace-pipeline status, logged before the
+    // configuration is read) are emitted at the default LOG_LEVEL.
+    let (_, output) = run_binary(&[("RABBITMQ_PASSWORD_FILE", "/nonexistent/secret")]);
+
+    assert!(output.contains("OpenTelemetry traces disabled"), "main.rs info line missing from output:\n{output}");
+}
+
+#[test]
+fn test_binary_logs_configuration_error_at_error_level() {
+    // LOG_LEVEL=ERROR keeps the fatal error and drops main.rs's info lines.
+    let (code, output) = run_binary(&[("RABBITMQ_PASSWORD_FILE", "/nonexistent/secret"), ("LOG_LEVEL", "ERROR")]);
+
+    assert_eq!(code, Some(1), "expected exit 1, output:\n{output}");
+    assert!(output.contains("❌ Configuration error:"), "configuration error missing from output:\n{output}");
+    assert!(!output.contains("OpenTelemetry traces disabled"), "info line leaked past LOG_LEVEL=ERROR:\n{output}");
 }
 
 #[test]

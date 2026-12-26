@@ -8,12 +8,17 @@ fn create_test_data_message(id: &str) -> DataMessage {
         sha256: format!("sha_{}", id),
         data: json!({"name": format!("Test {}", id)}),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     }
 }
 
 fn create_test_file_complete() -> FileCompleteMessage {
-    FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 100, file: "test.xml.gz".to_string() }
+    FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 100,
+        file: "test.xml.gz".to_string(),
+        skipped_lines: 0,
+    }
 }
 
 #[test]
@@ -83,8 +88,7 @@ fn test_message_file_complete_variant_round_trip() {
 
 #[test]
 fn test_data_message_with_empty_data() {
-    let msg =
-        DataMessage { id: "empty".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string(), raw_xml: None };
+    let msg = DataMessage { id: "empty".to_string(), sha256: "hash".to_string(), data: json!({}), dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     assert!(serialized.contains("\"id\":\"empty\""));
@@ -102,7 +106,6 @@ fn test_data_message_with_nested_data() {
             }
         }),
         dump_version: "20260101".to_string(),
-        raw_xml: None,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();
@@ -119,6 +122,7 @@ fn test_file_complete_message_fields() {
         timestamp: chrono::Utc::now(),
         total_processed: 12345,
         file: "label.jsonl.xz".to_string(),
+        skipped_lines: 0,
     };
 
     assert_eq!(msg.data_type, "labels");
@@ -172,8 +176,7 @@ fn test_large_data_message() {
         }
     });
 
-    let msg =
-        DataMessage { id: "large".to_string(), sha256: "hash".to_string(), data: large_data, dump_version: "20260101".to_string(), raw_xml: None };
+    let msg = DataMessage { id: "large".to_string(), sha256: "hash".to_string(), data: large_data, dump_version: "20260101".to_string() };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     assert!(serialized.len() > 5000); // Should be large

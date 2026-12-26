@@ -5,13 +5,14 @@ use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// GrooveMap catalog ingestion for MusicBrainz.
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
+#[clap(author, version, about, long_about = None, after_help = extractor::config::env_help())]
 struct Args {
     /// Force reprocess all files
     #[clap(short, long, env = "FORCE_REPROCESS", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false)]
@@ -52,14 +53,11 @@ async fn main() -> Result<()> {
     // (and logs once) when no OTLP endpoint is configured — never fails startup.
     let meter_provider = telemetry::init_metrics(telemetry::DEFAULT_SERVICE_NAME);
 
-    // Display ASCII art
-    print_ascii_art();
-
     // Load configuration from environment (drop-in replacement for extractor)
     let config = match ExtractorConfig::from_env() {
         Ok(c) => c,
         Err(e) => {
-            error!("❌ Configuration error: {}", e);
+            error!("❌ Configuration error: {:#}", e);
             std::process::exit(1);
         }
     };
@@ -77,10 +75,12 @@ async fn main() -> Result<()> {
     let trigger = Arc::new(Mutex::new(None::<bool>));
 
     // Start health server
-    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone());
+    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
+        .with_bind(config.health_bind)
+        .with_trigger_token(config.trigger_token.clone());
     let health_handle = tokio::spawn(async move {
         if let Err(e) = health_server.run().await {
-            error!("❌ Health server error: {}", e);
+            error!("❌ Health server error: {:#}", e);
         }
     });
 
@@ -95,7 +95,6 @@ async fn main() -> Result<()> {
 
     // Cleanup
     info!("🛑 Shutting down musicbrainz-ingestion...");
-    health_handle.abort();
 
     // Flush the final metric export and the last spans before the process goes away, on
     // BOTH exit paths — the failure path below ends in process::exit, which runs no
@@ -105,11 +104,12 @@ async fn main() -> Result<()> {
 
     match extraction_result {
         Ok(_) => {
+            health_handle.abort();
             info!("✅ musicbrainz-ingestion service shutdown complete");
             Ok(())
         }
         Err(e) => {
-            error!("❌ musicbrainz-ingestion failed: {}", e);
+            error!("❌ musicbrainz-ingestion failed: {:#}", e);
             // Sleep before exiting so docker-compose's `restart: on-failure`
             // policy can't flap us through a rate-limit window. The polite
             // client already absorbs single Retry-After cooldowns up to the
@@ -117,7 +117,12 @@ async fn main() -> Result<()> {
             // this cooldown is a backstop for the residual case where the
             // failure cause is something the client can't retry past
             // (cap exceeded, network error, etc.).
-            apply_failure_cooldown(std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref()).await;
+            //
+            // The health server stays up through the cooldown, so /health keeps answering and
+            // reports `extraction_status: failed` instead of the port going dark for 10 minutes.
+            // A SIGTERM or Ctrl+C ends the cooldown at once.
+            apply_failure_cooldown(std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref(), &shutdown).await;
+            health_handle.abort();
             std::process::exit(1);
         }
     }
@@ -134,12 +139,24 @@ fn parse_failure_cooldown(env_value: Option<&str>) -> u64 {
     env_value.and_then(|s| s.parse::<u64>().ok()).unwrap_or(DEFAULT_FAILURE_COOLDOWN_SECS)
 }
 
-/// Sleep the configured failure cooldown, if non-zero, before the caller exits.
-async fn apply_failure_cooldown(env_value: Option<&str>) {
+/// Sleep the configured failure cooldown, if non-zero, before the caller exits. Returns at once
+/// when `shutdown` is cancelled, whether the signal arrives during the cooldown or arrived
+/// earlier: an operator stop must not wait out a restart-loop guard.
+async fn apply_failure_cooldown(env_value: Option<&str>, shutdown: &CancellationToken) {
     let cooldown = parse_failure_cooldown(env_value);
-    if cooldown > 0 {
-        error!("😴 Sleeping {}s before exiting to avoid restart-loop flapping (override with FAILURE_COOLDOWN_SECS=0)", cooldown);
-        tokio::time::sleep(std::time::Duration::from_secs(cooldown)).await;
+    if cooldown == 0 {
+        return;
+    }
+    if shutdown.is_cancelled() {
+        info!("🛑 Shutdown already requested, skipping the {}s failure cooldown", cooldown);
+        return;
+    }
+    error!("😴 Sleeping {}s before exiting to avoid restart-loop flapping (override with FAILURE_COOLDOWN_SECS=0; SIGTERM exits at once)", cooldown);
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(cooldown)) => {}
+        _ = shutdown.cancelled() => {
+            info!("🛑 Shutdown requested during the failure cooldown, exiting now");
+        }
     }
 }
 
@@ -147,50 +164,86 @@ fn startup_banner_message() -> &'static str {
     "🚀 Starting GrooveMap musicbrainz-ingestion"
 }
 
-fn print_ascii_art() {
-    println!("{}", ascii_art());
-}
-
-fn ascii_art() -> &'static str {
-    r#"
-         _        _               _                  _   _
- __ __ _| |_ __ _| |___  __ _ ___(_)_ _  __ _ ___ __| |_(_)___ _ _
-/ _/ _` |  _/ _` | / _ \/ _` |___| | ' \/ _` / -_|_-<  _| / _ \ ' \
-\__\__,_|\__\__,_|_\___/\__, |   |_|_||_\__, \___/__/\__|_\___/_||_|
-                        |___/           |___/
-                          musicbrainz-ingestion
-"#
-}
-
-fn setup_shutdown_handler() -> Arc<tokio::sync::Notify> {
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let shutdown_clone = shutdown.clone();
+/// Install SIGTERM/SIGINT handling and return the token they cancel.
+///
+/// The token is level-triggered: it stays cancelled, so code that only starts waiting after the
+/// signal (the failure cooldown, a download that begins later) still sees it. An edge-triggered
+/// `Notify::notify_waiters()` here used to wake only whoever was parked at that instant.
+///
+/// Once tokio installs these handlers the default "terminate" action is gone for the life of the
+/// process, so the task keeps listening after the first signal: a second SIGTERM or Ctrl+C exits
+/// immediately instead of being swallowed.
+fn setup_shutdown_handler() -> CancellationToken {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    // Installed here, not inside the task, so a signal that arrives before the task first runs
+    // is already captured.
+    let mut signals = ShutdownSignals::install();
 
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).expect("failed to install SIGTERM handler");
-            tokio::select! {
-                _ = signal::ctrl_c() => {
-                    info!("🛑 Received SIGINT (Ctrl+C)");
-                }
-                _ = sigterm.recv() => {
-                    info!("🛑 Received SIGTERM");
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = signal::ctrl_c().await;
-            info!("🛑 Received shutdown signal");
-        }
-        shutdown_clone.notify_waiters();
+        let (name, _) = signals.next().await;
+        info!("🛑 Received {}", name);
+        token.cancel();
+
+        let (name, code) = signals.next().await;
+        warn!("🛑 Received {} again while shutting down, exiting immediately", name);
+        std::process::exit(code);
     });
 
     shutdown
 }
 
-/// Build tracing filter string from Python-style log level
+/// The process's SIGINT and SIGTERM listeners, created once so no signal falls between waits.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use signal::unix::{SignalKind, signal as unix_signal};
+            Self {
+                interrupt: unix_signal(SignalKind::interrupt()).expect("failed to install SIGINT handler"),
+                terminate: unix_signal(SignalKind::terminate()).expect("failed to install SIGTERM handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for the next SIGINT or SIGTERM; returns its name and the conventional `128 + signo`
+    /// exit status.
+    async fn next(&mut self) -> (&'static str, i32) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => ("SIGINT (Ctrl+C)", 130),
+                _ = self.terminate.recv() => ("SIGTERM", 143),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = signal::ctrl_c().await;
+            ("shutdown signal", 130)
+        }
+    }
+}
+
+/// Tracing target of this binary's own events (`main.rs`). The binary is a separate crate from
+/// the `extractor` library, so its events carry this target, not `extractor`, and the filter
+/// has to enable it by name or every line logged here is dropped.
+const BINARY_LOG_TARGET: &str = module_path!();
+
+/// Build tracing filter string from Python-style log level.
+///
+/// Enables the library (`extractor`) and this binary ([`BINARY_LOG_TARGET`]) at the requested
+/// level, and `lapin` one notch quieter.
 fn build_tracing_filter(log_level: &str) -> String {
     let rust_level = match log_level.to_uppercase().as_str() {
         "DEBUG" => "debug",
@@ -201,7 +254,7 @@ fn build_tracing_filter(log_level: &str) -> String {
         _ => "info",
     };
     let lapin_level = if rust_level == "debug" { "info" } else { "warn" };
-    format!("extractor={},lapin={}", rust_level, lapin_level)
+    format!("extractor={rust_level},{BINARY_LOG_TARGET}={rust_level},lapin={lapin_level}")
 }
 
 #[cfg(test)]

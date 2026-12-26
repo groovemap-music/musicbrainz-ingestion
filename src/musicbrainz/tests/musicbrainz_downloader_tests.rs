@@ -100,7 +100,7 @@ async fn test_download_latest_new_version() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(v) if v == "20260325-001001"));
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260325-001001"));
 
     let version_dir = dir.path().join("20260325-001001");
     assert!(version_dir.join("artist.jsonl.xz").exists());
@@ -121,6 +121,20 @@ async fn test_download_latest_new_version() {
     let mut artist_content = String::new();
     decoder.read_to_string(&mut artist_content).unwrap();
     assert!(artist_content.contains("test-artist"));
+
+    // Every file written is reported with the SHA-256 and size of the bytes now on disk: the
+    // checksum later runs verify the local file against.
+    let fetched = result.fetched();
+    let mut names: Vec<&str> = fetched.iter().map(|f| f.file_name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["artist.jsonl.xz", "label.jsonl.xz", "release-group.jsonl.xz", "release.jsonl.xz"]);
+    for file in fetched {
+        let on_disk = std::fs::read(version_dir.join(&file.file_name)).unwrap();
+        assert_eq!(file.sha256, hex::encode(Sha256::digest(&on_disk)), "{}", file.file_name);
+        assert_eq!(file.bytes, on_disk.len() as u64, "{}", file.file_name);
+        let (sha256, bytes) = sha256_file(&version_dir.join(&file.file_name), &CancellationToken::new()).unwrap();
+        assert_eq!((sha256.as_str(), bytes), (file.sha256.as_str(), file.bytes), "{}", file.file_name);
+    }
 }
 
 #[tokio::test]
@@ -529,7 +543,7 @@ async fn test_download_latest_retry_on_failure() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(_)));
+    assert!(matches!(result, MbDownloadResult::Downloaded(..)));
     assert!(dir.path().join("20260325-001001/artist.jsonl.xz").exists());
     // Source tarball is deleted after successful extraction to reclaim disk space
     assert!(!dir.path().join("20260325-001001/artist.tar.xz").exists());
@@ -583,7 +597,7 @@ fn test_mb_download_result_version_already_current() {
 
 #[test]
 fn test_mb_download_result_version_downloaded() {
-    let result = MbDownloadResult::Downloaded("20260325-001001".to_string());
+    let result = MbDownloadResult::Downloaded("20260325-001001".to_string(), Vec::new());
     assert_eq!(result.version(), "20260325-001001");
 }
 
@@ -810,7 +824,7 @@ async fn test_download_latest_retry_cleans_up_dest_file() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(_)));
+    assert!(matches!(result, MbDownloadResult::Downloaded(..)));
     // Verify the files exist and the dest file was cleaned up between retries
     assert!(dir.path().join("20260325-001001/artist.jsonl.xz").exists());
     assert!(dir.path().join("20260325-001001/label.jsonl.xz").exists());
@@ -1266,7 +1280,7 @@ async fn test_download_latest_resumes_per_entity() {
     let downloader = MbDownloader::new(dir.path().to_path_buf(), base_url);
     let result = downloader.download_latest().await.unwrap();
 
-    assert!(matches!(result, MbDownloadResult::Downloaded(v) if v == "20260325-001001"));
+    assert!(matches!(result, MbDownloadResult::Downloaded(v, _) if v == "20260325-001001"));
 
     release_mock.assert_async().await;
     artist_mock.assert_async().await;
@@ -1349,7 +1363,9 @@ fn artist_lines(count: usize) -> String {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             noise.push_str(&format!("{state:016x}"));
         }
-        out.push_str(&format!(r#"{{"id":"mbid-{i}","name":"Artist {noise}","sort-name":"Artist {i}","type":"Person","relations":[]}}"#));
+        out.push_str(&format!(
+            r#"{{"id":"00000000-0000-4000-8000-{i:012}","name":"Artist {noise}","sort-name":"Artist {i}","type":"Person","relations":[]}}"#
+        ));
         out.push('\n');
     }
     out
@@ -1383,8 +1399,16 @@ fn parse_count(path: &Path) -> u64 {
         }
         n
     });
-    let count =
-        crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(path, crate::types::DataType::Artists, sender, None, "20260101-000000").unwrap();
+    let count = crate::musicbrainz::jsonl_parser::parse_mb_jsonl_file(
+        path,
+        crate::types::DataType::Artists,
+        sender,
+        None,
+        "20260101-000000",
+        crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
+    )
+    .unwrap()
+    .records;
     assert_eq!(drain.join().unwrap(), count);
     count
 }
@@ -1399,6 +1423,9 @@ fn xz_thread_count_defaults_capped_and_env_overrides() {
     // Invalid or zero overrides fall back to the capped default.
     assert_eq!(resolve_xz_threads(Some("0"), 14), 6);
     assert_eq!(resolve_xz_threads(Some("many"), 14), 6);
+    assert_eq!(resolve_xz_threads(Some("64"), 14), 64);
+    assert_eq!(resolve_xz_threads(Some("65"), 14), 6);
+    assert_eq!(resolve_xz_threads(Some("600"), 4), 4);
 }
 
 #[test]
@@ -1558,4 +1585,222 @@ fn bench_extract_end_to_end() {
         xz_threads()
     );
     println!("lines parsed by real parser: {}", parse_count(&out));
+}
+
+#[test]
+fn test_prune_old_versions_keeps_the_newest_and_the_current() {
+    let root = tempfile::TempDir::new().unwrap();
+    for v in ["20251101-000001", "20251201-000001", "20260101-000001", "20260201-000001"] {
+        std::fs::create_dir_all(root.path().join(v)).unwrap();
+    }
+    std::fs::create_dir_all(root.path().join("notes")).unwrap();
+    std::fs::write(root.path().join("20250101-000001"), b"a file, not a version directory").unwrap();
+
+    // keep 3 newest with the second newest current: the newer one is left alone.
+    let removed = prune_old_versions(root.path(), "20260101-000001", 3);
+
+    assert_eq!(removed, vec!["20251101-000001".to_string()]);
+    for stays in ["20251201-000001", "20260101-000001", "20260201-000001", "notes", "20250101-000001"] {
+        assert!(root.path().join(stays).exists(), "{stays} stays");
+    }
+}
+
+#[test]
+fn test_prune_old_versions_with_keep_one_leaves_only_the_current() {
+    let root = tempfile::TempDir::new().unwrap();
+    for v in ["20251201-000001", "20260101-000001"] {
+        std::fs::create_dir_all(root.path().join(v)).unwrap();
+    }
+    assert_eq!(prune_old_versions(root.path(), "20260101-000001", 1), vec!["20251201-000001".to_string()]);
+    assert!(root.path().join("20260101-000001").is_dir());
+    // 0 never deletes the current version.
+    assert!(prune_old_versions(root.path(), "20260101-000001", 0).is_empty());
+    assert!(root.path().join("20260101-000001").is_dir());
+}
+
+// ── fallback to the newest complete version ─────────────────────────────
+
+/// Mock the four tarballs and the SHA256SUMS of `version`; returns the mocks to keep alive.
+async fn mock_complete_version(server: &mut mockito::ServerGuard, version: &str) -> Vec<mockito::Mock> {
+    mock_complete_version_under(server, "", version).await
+}
+
+/// As [`mock_complete_version`], with every path under `prefix` (e.g. `/json-dumps`).
+async fn mock_complete_version_under(server: &mut mockito::ServerGuard, prefix: &str, version: &str) -> Vec<mockito::Mock> {
+    let mut mocks = Vec::new();
+    let mut sha256_lines = String::new();
+    for entity in &["artist", "label", "release-group", "release"] {
+        let content = format!("{{\"id\":\"test-{entity}\"}}\n");
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let mut header = tar::Header::new_gnu();
+            header.set_path(format!("{entity}/mbdump/{entity}")).unwrap();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, content.as_bytes()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(&tar_data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        sha256_lines.push_str(&format!("{} *{entity}.tar.xz\n", hex::encode(sha2::Sha256::digest(&compressed))));
+        mocks.push(
+            server
+                .mock("GET", format!("{prefix}/{version}/{entity}.tar.xz").as_str())
+                .with_status(200)
+                .with_body(compressed)
+                .create_async()
+                .await,
+        );
+    }
+    mocks.push(
+        server
+            .mock("GET", format!("{prefix}/{version}/SHA256SUMS").as_str())
+            .with_status(200)
+            .with_body(sha256_lines)
+            .create_async()
+            .await,
+    );
+    mocks
+}
+
+#[tokio::test]
+async fn test_download_latest_falls_back_when_newest_sha256sums_404() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(404).create_async().await;
+    let _older = mock_complete_version(&mut server, "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260101-000001"));
+    assert!(dir.path().join("20260101-000001").join("artist.jsonl.xz").exists());
+    assert!(!dir.path().join("20260105-000001").exists(), "the incomplete newer directory must not be created");
+}
+
+#[tokio::test]
+async fn test_download_latest_falls_back_when_newest_lacks_a_tarball() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server
+        .mock("GET", "/20260105-000001/SHA256SUMS")
+        .with_status(200)
+        .with_body("abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 *label.tar.xz\n")
+        .create_async()
+        .await;
+    let _older = mock_complete_version(&mut server, "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert_eq!(result.version(), "20260101-000001");
+}
+
+#[tokio::test]
+async fn test_download_latest_fails_when_no_version_is_complete() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _a = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(404).create_async().await;
+    let _b = server.mock("GET", "/20260101-000001/SHA256SUMS").with_status(404).create_async().await;
+
+    let err = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap_err().to_string();
+
+    assert!(err.contains("No complete MusicBrainz dump version"), "{err}");
+    assert!(err.contains("20260105-000001") && err.contains("20260101-000001"), "every skipped version is named: {err}");
+}
+
+#[tokio::test]
+async fn test_download_latest_server_error_on_newest_does_not_fall_back() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a><a href="20260105-000001/">x</a>"#;
+    let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
+    let _newer = server.mock("GET", "/20260105-000001/SHA256SUMS").with_status(503).expect_at_least(1).create_async().await;
+    // The older version is complete: reaching it would be the bug.
+    let older = server.mock("GET", "/20260101-000001/SHA256SUMS").with_status(200).expect(0).create_async().await;
+
+    let cfg = PoliteConfig {
+        min_gap: std::time::Duration::from_millis(1),
+        max_retry_after: std::time::Duration::from_millis(1),
+        max_throttle_retries: 1,
+        request_timeout: std::time::Duration::from_secs(5),
+        read_timeout: std::time::Duration::from_secs(5),
+    };
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).with_polite_config(cfg).download_latest().await;
+
+    assert!(result.is_err(), "a 503 on the newest SHA256SUMS says nothing about the version and must fail the run");
+    older.assert_async().await;
+    assert!(!dir.path().join("20260101-000001").exists());
+}
+
+// ── dump base URL: the trailing slash is optional ───────────────────────
+
+#[test]
+fn test_dump_url_is_the_same_with_or_without_a_trailing_slash() {
+    let dir = PathBuf::from("/unused");
+    let bases = ["http://127.0.0.1:54224/json-dumps", "http://127.0.0.1:54224/json-dumps/", "http://127.0.0.1:54224/json-dumps//"];
+    for base in bases {
+        let downloader = MbDownloader::new(dir.clone(), base.to_string());
+        assert_eq!(
+            downloader.dump_url("20260101-000001/SHA256SUMS").unwrap(),
+            "http://127.0.0.1:54224/json-dumps/20260101-000001/SHA256SUMS",
+            "base {base:?}"
+        );
+        assert_eq!(
+            downloader.dump_url("20260101-000001/artist.tar.xz").unwrap(),
+            "http://127.0.0.1:54224/json-dumps/20260101-000001/artist.tar.xz",
+            "base {base:?}"
+        );
+    }
+}
+
+#[test]
+fn test_dump_url_keeps_a_bare_host_root() {
+    let downloader = MbDownloader::new(PathBuf::from("/unused"), "http://127.0.0.1:54224".to_string());
+    assert_eq!(downloader.dump_url("20260101-000001/SHA256SUMS").unwrap(), "http://127.0.0.1:54224/20260101-000001/SHA256SUMS");
+}
+
+#[tokio::test]
+async fn test_download_latest_without_trailing_slash_requests_the_dump_paths() {
+    // The reported scenario: MUSICBRAINZ_DUMP_URL=<host>/json-dumps. The index and every dump file
+    // must be requested under /json-dumps/, never as /json-dumps20260101-000001/....
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/json-dumps", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a>"#;
+    let _index = server.mock("GET", "/json-dumps/").with_status(200).with_body(index_html).create_async().await;
+    let mocks = mock_complete_version_under(&mut server, "/json-dumps", "20260101-000001").await;
+    let misrouted = server.mock("GET", mockito::Matcher::Regex("^/json-dumps[0-9]".into())).with_status(404).expect(0).create_async().await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert!(matches!(&result, MbDownloadResult::Downloaded(v, _) if v == "20260101-000001"));
+    assert!(dir.path().join("20260101-000001").join("artist.jsonl.xz").exists());
+    misrouted.assert_async().await;
+    drop(mocks);
+}
+
+#[tokio::test]
+async fn test_download_latest_with_double_trailing_slash_requests_the_same_paths() {
+    let dir = TempDir::new().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let base_url = format!("{}/json-dumps//", server.url());
+    let index_html = r#"<a href="20260101-000001/">x</a>"#;
+    let _index = server.mock("GET", "/json-dumps/").with_status(200).with_body(index_html).create_async().await;
+    let _mocks = mock_complete_version_under(&mut server, "/json-dumps", "20260101-000001").await;
+
+    let result = MbDownloader::new(dir.path().to_path_buf(), base_url).download_latest().await.unwrap();
+
+    assert_eq!(result.version(), "20260101-000001");
 }

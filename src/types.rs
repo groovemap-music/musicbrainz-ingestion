@@ -88,7 +88,16 @@ impl ExtractionProgress {
         }
     }
 
-    #[allow(dead_code)]
+    /// Set the given data type's tally, as when an abandoned attempt's records are taken back.
+    pub fn set(&mut self, data_type: DataType, count: u64) {
+        match data_type {
+            DataType::Artists => self.artists = count,
+            DataType::Labels => self.labels = count,
+            DataType::ReleaseGroups => self.release_groups = count,
+            DataType::Releases => self.releases = count,
+        }
+    }
+
     pub fn get(&self, data_type: DataType) -> u64 {
         match data_type {
             DataType::Artists => self.artists,
@@ -119,7 +128,7 @@ pub enum Message {
 ///
 /// Used to produce a content hash from the post-filter data so that
 /// consumers can detect when the *consumer-facing* payload has changed,
-/// even if the upstream source (XML/JSONL) is identical.
+/// even if the upstream JSONL line is identical.
 pub fn calculate_content_hash(data: &serde_json::Value) -> String {
     let json_str = serde_json::to_string(data).unwrap_or_default();
     let mut hasher = Sha256::new();
@@ -138,10 +147,6 @@ pub struct DataMessage {
     pub dump_version: String,
     #[serde(flatten)]
     pub data: serde_json::Value,
-    /// Raw XML fragment for data quality inspection; never serialized to AMQP
-    #[serde(skip)]
-    #[allow(dead_code)]
-    pub raw_xml: Option<Vec<u8>>,
 }
 
 /// File completion message
@@ -151,6 +156,12 @@ pub struct FileCompleteMessage {
     pub timestamp: DateTime<Utc>,
     pub total_processed: u64,
     pub file: String,
+    /// Non-empty lines of the file that could not be parsed into a record and so were never
+    /// published. `total_processed` counts only the records that were sent, so without this a
+    /// consumer cannot tell a complete file from one that silently lost lines. Defaulted so a
+    /// message from before the field existed still deserializes.
+    #[serde(default)]
+    pub skipped_lines: u64,
 }
 
 /// Extraction complete message — sent once after all files finish processing
@@ -160,22 +171,11 @@ pub struct ExtractionCompleteMessage {
     pub timestamp: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub record_counts: std::collections::HashMap<String, u64>,
-}
-
-/// File information from S3
-#[derive(Debug, Clone)]
-pub struct S3FileInfo {
-    pub name: String,
-    pub size: u64,
-}
-
-/// Local file information with metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalFileInfo {
-    pub path: String,
-    pub checksum: String,
-    pub version: String,
-    pub size: u64,
+    /// Per entity type, the unparsable lines skipped while extracting it — the same count each
+    /// type's `file_complete` carried as `skipped_lines`. Defaulted so a message from before the
+    /// field existed still deserializes.
+    #[serde(default)]
+    pub skipped_line_counts: std::collections::HashMap<String, u64>,
 }
 
 #[cfg(test)]

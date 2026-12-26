@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::message_queue::MockMessagePublisher;
-use crate::runtime::{BatcherConfig, ExtractorState, message_batcher, message_publisher};
+use crate::runtime::{BatcherConfig, ExtractorState, PublisherConfig, message_batcher, message_publisher};
 use crate::state_marker::StateMarker;
 use crate::types::{DataMessage, DataType};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
@@ -74,13 +74,7 @@ fn assert_instrument(observations: &[(String, BTreeSet<String>)], name: &str, ex
 }
 
 fn sample_message(id: &str) -> DataMessage {
-    DataMessage {
-        id: id.to_string(),
-        sha256: String::new(),
-        data: serde_json::json!({"name": id}),
-        dump_version: "20260101".to_string(),
-        raw_xml: None,
-    }
+    DataMessage { id: id.to_string(), sha256: String::new(), data: serde_json::json!({"name": id}), dump_version: "20260101".to_string() }
 }
 
 fn batcher_config(batch_size: usize, temp: &tempfile::TempDir) -> BatcherConfig {
@@ -126,13 +120,24 @@ async fn publish_path_records_publish_stage_errors() {
     set_source(SOURCE_MUSICBRAINZ);
 
     let mut publisher = MockMessagePublisher::new();
-    publisher.expect_publish_batch().returning(|_, _| Err(anyhow::anyhow!("broker refused the batch")));
+    publisher
+        .expect_publish_batch()
+        .returning(|_, _| Err(crate::message_queue::BatchPublishError::none_confirmed(anyhow::anyhow!("broker refused the batch"))));
 
     let (batch_tx, batch_rx) = mpsc::channel::<Vec<DataMessage>>(4);
     batch_tx.send(vec![sample_message("a0")]).await.expect("send batch");
     drop(batch_tx);
 
-    let result = message_publisher(batch_rx, Arc::new(publisher), DataType::Artists, Arc::new(RwLock::new(ExtractorState::default()))).await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = PublisherConfig {
+        data_type: DataType::Artists,
+        state: Arc::new(RwLock::new(ExtractorState::default())),
+        state_marker: Arc::new(tokio::sync::Mutex::new(StateMarker::new("20260101".to_string()))),
+        marker_path: temp.path().join("marker.json"),
+        file_name: "artist.jsonl.xz".to_string(),
+        state_save_interval: 5000,
+    };
+    let result = message_publisher(batch_rx, Arc::new(publisher), config).await;
     assert!(result.is_err(), "a failing publisher must propagate the error");
 
     let observations = flush_observations();

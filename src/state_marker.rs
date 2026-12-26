@@ -7,6 +7,19 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+/// The most error messages a phase's `errors` list keeps. Older ones are dropped first, so the
+/// list shows the most recent causes without growing across runs of the same version.
+pub const MAX_PHASE_ERRORS: usize = 20;
+
+/// Append `error` to a phase's `errors`, keeping only the newest [`MAX_PHASE_ERRORS`].
+fn push_bounded(errors: &mut Vec<String>, error: String) {
+    errors.push(error);
+    if errors.len() > MAX_PHASE_ERRORS {
+        let excess = errors.len() - MAX_PHASE_ERRORS;
+        errors.drain(..excess);
+    }
+}
+
 /// Phase status for tracking progress
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,8 +84,12 @@ impl Default for DownloadPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileProcessingStatus {
     pub status: PhaseStatus,
+    /// Records the parser read from the file and handed to the batcher.
     pub records_extracted: u64,
+    /// Messages the broker confirmed (acked and routed). A nacked, returned or timed-out
+    /// message is not counted, so a completed file has `messages_published == records_extracted`.
     pub messages_published: u64,
+    /// Batches the broker confirmed in full.
     pub batches_sent: u64,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -82,6 +99,13 @@ pub struct FileProcessingStatus {
     /// in which case the status is left alone rather than speculatively invalidated.
     #[serde(default)]
     pub source_checksum: Option<String>,
+    /// Unparsable lines the parser skipped in this file; `records_extracted` does not include
+    /// them. Defaulted so markers written before this field existed still load.
+    #[serde(default)]
+    pub skipped_lines: u64,
+    /// The 1-based line numbers of the first few skipped lines, for locating them in the dump.
+    #[serde(default)]
+    pub first_skipped_lines: Vec<u64>,
 }
 
 impl Default for FileProcessingStatus {
@@ -94,6 +118,8 @@ impl Default for FileProcessingStatus {
             started_at: None,
             completed_at: None,
             source_checksum: None,
+            skipped_lines: 0,
+            first_skipped_lines: Vec::new(),
         }
     }
 }
@@ -107,6 +133,9 @@ pub struct ProcessingPhase {
     pub files_processed: usize,
     pub files_total: usize,
     pub records_extracted: u64,
+    /// Sum of `skipped_lines` over every file. Defaulted so older markers still load.
+    #[serde(default)]
+    pub skipped_lines: u64,
     pub current_file: Option<String>,
     pub progress_by_file: HashMap<String, FileProcessingStatus>,
     pub errors: Vec<String>,
@@ -121,6 +150,7 @@ impl Default for ProcessingPhase {
             files_processed: 0,
             files_total: 0,
             records_extracted: 0,
+            skipped_lines: 0,
             current_file: None,
             progress_by_file: HashMap::new(),
             errors: Vec::new(),
@@ -214,7 +244,7 @@ impl StateMarker {
         let contents = match read_result {
             Ok(contents) => contents,
             Err(e) => {
-                warn!("⚠️ Failed to read state marker file, will start fresh: {}", e);
+                warn!("⚠️ Failed to read state marker file, will start fresh: {:#}", e);
                 return Ok(None);
             }
         };
@@ -225,7 +255,7 @@ impl StateMarker {
                 Ok(Some(marker))
             }
             Err(e) => {
-                warn!("⚠️ Failed to parse state marker JSON, will start fresh: {}", e);
+                warn!("⚠️ Failed to parse state marker JSON, will start fresh: {:#}", e);
                 Ok(None)
             }
         }
@@ -270,10 +300,10 @@ impl StateMarker {
                 // the extraction over it.
                 Ok(dir) => {
                     if let Err(e) = dir.sync_all().await {
-                        debug!("⚠️ Could not fsync state marker directory {}: {}", parent.display(), e);
+                        debug!("⚠️ Could not fsync state marker directory {}: {:#}", parent.display(), e);
                     }
                 }
-                Err(e) => debug!("⚠️ Could not open state marker directory {} for fsync: {}", parent.display(), e),
+                Err(e) => debug!("⚠️ Could not open state marker directory {} for fsync: {:#}", parent.display(), e),
             }
         }
 
@@ -298,11 +328,11 @@ impl StateMarker {
     pub fn should_process(&self) -> ProcessingDecision {
         // A failed or interrupted download phase normally means "start over". That is
         // only safe while nothing has been processed yet: the download layer is
-        // idempotent and self-healing (checksums re-download exactly what is missing or
-        // corrupt), whereas processing progress costs hours of parsing and tens of
-        // millions of republished messages to rebuild. A resumed run re-enters the
-        // download phase on every cycle just to re-verify already-present dumps, so a
-        // crash inside that window must not demote completed files.
+        // idempotent and self-healing (every file a run reads is first checked against the
+        // checksum recorded when it was downloaded, and a missing or damaged file is
+        // downloaded again), whereas processing progress costs hours of parsing and tens of
+        // millions of republished messages to rebuild. A crash while a damaged file is being
+        // downloaded again must not demote the files already completed.
         let download_incomplete = self.download_phase.status == PhaseStatus::Failed || self.download_phase.status == PhaseStatus::InProgress;
 
         if download_incomplete {
@@ -345,14 +375,67 @@ impl StateMarker {
         ProcessingDecision::Continue
     }
 
-    /// Mark download phase as started
+    /// A fresh marker for the same version that keeps only what is known about the files on
+    /// disk: the per-file download records and their checksums.
+    ///
+    /// Used when processing starts over (a forced run, or a download that failed before any
+    /// file was processed). The processing state is discarded, but the checksums are the only
+    /// way to tell later that a local file was damaged, so they must survive.
+    pub fn restarted(&self) -> Self {
+        let mut fresh = Self::new(self.current_version.clone());
+        fresh.download_phase.downloads_by_file = self.download_phase.downloads_by_file.clone();
+        fresh.download_phase.files_total = self.download_phase.files_total;
+        fresh.recount_downloads();
+        fresh
+    }
+
+    /// Mark a download pass as started.
+    ///
+    /// The records of files already on disk are kept: their checksums are what every later run
+    /// verifies those files against before reading them. `started_at` keeps the first pass's
+    /// start, so `total_duration_seconds` spans the version's whole extraction.
     pub fn start_download(&mut self, files_total: usize) {
         self.download_phase.status = PhaseStatus::InProgress;
-        self.download_phase.started_at = Some(Utc::now());
+        self.download_phase.started_at.get_or_insert_with(Utc::now);
+        self.download_phase.completed_at = None;
         self.download_phase.files_total = files_total;
-        self.download_phase.files_downloaded = 0;
-        self.download_phase.bytes_downloaded = 0;
-        self.download_phase.downloads_by_file.clear();
+        self.recount_downloads();
+    }
+
+    /// Mark the download pass as failed with `error`.
+    pub fn fail_download(&mut self, error: String) {
+        self.download_phase.status = PhaseStatus::Failed;
+        push_bounded(&mut self.download_phase.errors, error);
+    }
+
+    /// Record why processing failed, in `processing_phase.errors` (bounded).
+    pub fn record_processing_error(&mut self, error: String) {
+        push_bounded(&mut self.processing_phase.errors, error);
+    }
+
+    /// Record why publishing failed, in `publishing_phase.errors` (bounded).
+    pub fn record_publishing_error(&mut self, error: String) {
+        push_bounded(&mut self.publishing_phase.errors, error);
+    }
+
+    /// The SHA-256 recorded for the bytes of `filename` when they were downloaded or first
+    /// verified, if any.
+    pub fn recorded_checksum(&self, filename: &str) -> Option<&str> {
+        self.download_phase.downloads_by_file.get(filename).and_then(|s| s.checksum.as_deref())
+    }
+
+    /// Forget the download record of `filename`, whose local file was found damaged and
+    /// deleted. The file is downloaded again and recorded afresh.
+    pub fn forget_download(&mut self, filename: &str) {
+        self.download_phase.downloads_by_file.remove(filename);
+        self.recount_downloads();
+    }
+
+    /// Recompute the download totals from the per-file records.
+    fn recount_downloads(&mut self) {
+        let files = &self.download_phase.downloads_by_file;
+        self.download_phase.files_downloaded = files.values().filter(|s| s.status == PhaseStatus::Completed).count();
+        self.download_phase.bytes_downloaded = files.values().map(|s| s.bytes_downloaded).sum();
     }
 
     /// Mark a file download as started
@@ -483,9 +566,31 @@ impl StateMarker {
             status.batches_sent = batches;
         }
 
+        self.sync_published();
+    }
+
+    /// Record how many records of `filename` the parser has handed on so far.
+    pub fn update_file_records(&mut self, filename: &str, records: u64) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.records_extracted = records;
+        }
+        self.sync_phase_totals();
+    }
+
+    /// Record how many messages of `filename` the broker has confirmed so far, and how many
+    /// batches it confirmed in full. Only the publisher calls this, after each batch's confirms.
+    pub fn record_published(&mut self, filename: &str, messages: u64, batches: u64) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.messages_published = messages;
+            status.batches_sent = batches;
+        }
+        self.sync_published();
+    }
+
+    /// Recompute the totals and, once anything is confirmed, mark publishing as under way.
+    fn sync_published(&mut self) {
         self.sync_phase_totals();
 
-        // Update publishing phase status if any messages have been published
         if self.publishing_phase.messages_published > 0 {
             self.publishing_phase.status = PhaseStatus::InProgress;
             self.publishing_phase.last_amqp_heartbeat = Some(Utc::now());
@@ -498,10 +603,8 @@ impl StateMarker {
             status.status = PhaseStatus::Completed;
             status.completed_at = Some(Utc::now());
             status.records_extracted = records;
-            // Only set messages_published if it was not tracked independently
-            if status.messages_published == 0 {
-                status.messages_published = records;
-            }
+            // messages_published is left as the publisher recorded it: only confirmed
+            // messages count, so it is never filled in from the record count.
         }
 
         self.processing_phase.files_processed += 1;
@@ -512,9 +615,34 @@ impl StateMarker {
         }
     }
 
+    /// Mark the processing of `filename` as failed (its causes are recorded in the phase's
+    /// `errors` as they happen). The file stays pending, so the next run processes it again
+    /// from its first record.
+    pub fn fail_file_processing(&mut self, filename: &str) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.status = PhaseStatus::Failed;
+        }
+        if let Some(data_type) = extract_data_type(filename) {
+            self.summary.files_by_type.insert(data_type, PhaseStatus::Failed);
+        }
+    }
+
+    /// Record the unparsable lines the parser skipped in `filename`.
+    ///
+    /// Called whether or not the file then counts as extracted, so a file failed for having too
+    /// many skips still shows how many, and where, in the marker.
+    pub fn record_skipped_lines(&mut self, filename: &str, skipped_lines: u64, first_skipped_lines: &[u64]) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.skipped_lines = skipped_lines;
+            status.first_skipped_lines = first_skipped_lines.to_vec();
+        }
+        self.sync_phase_totals();
+    }
+
     /// Sync processing and publishing phase totals from per-file progress
     fn sync_phase_totals(&mut self) {
         self.processing_phase.records_extracted = self.processing_phase.progress_by_file.values().map(|s| s.records_extracted).sum();
+        self.processing_phase.skipped_lines = self.processing_phase.progress_by_file.values().map(|s| s.skipped_lines).sum();
         self.publishing_phase.messages_published = self.processing_phase.progress_by_file.values().map(|s| s.messages_published).sum();
         self.publishing_phase.batches_sent = self.processing_phase.progress_by_file.values().map(|s| s.batches_sent).sum();
     }

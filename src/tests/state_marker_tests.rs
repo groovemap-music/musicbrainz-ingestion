@@ -542,6 +542,71 @@ fn test_identical_redownload_keeps_completion() {
 }
 
 #[test]
+fn test_restarted_marker_keeps_only_the_download_records() {
+    // A forced or restarted run discards processing state, but the checksums of the files on
+    // disk are the only way to notice later that one was damaged, so they must survive.
+    let file = "artist.jsonl.xz";
+    let marker = marker_with_processed_file(file, "checksum-on-disk", 500);
+
+    let restarted = marker.restarted();
+
+    assert_eq!(restarted.current_version, marker.current_version);
+    assert_eq!(restarted.recorded_checksum(file), Some("checksum-on-disk"));
+    assert_eq!(restarted.download_phase.files_downloaded, 1);
+    assert_eq!(restarted.download_phase.bytes_downloaded, 1024);
+    assert_eq!(restarted.download_phase.status, PhaseStatus::Pending);
+    assert!(restarted.download_phase.started_at.is_none(), "the restarted run's duration starts with its own download");
+    assert!(restarted.processing_phase.progress_by_file.is_empty());
+    assert_eq!(restarted.summary.overall_status, PhaseStatus::Pending);
+    assert_eq!(restarted.should_process(), ProcessingDecision::Continue);
+}
+
+#[test]
+fn test_start_download_keeps_the_records_of_files_on_disk() {
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    let first_start = marker.download_phase.started_at;
+
+    marker.start_download(4);
+
+    assert_eq!(marker.download_phase.status, PhaseStatus::InProgress);
+    assert_eq!(marker.recorded_checksum("artist.jsonl.xz"), Some("checksum-on-disk"));
+    assert_eq!(marker.download_phase.files_downloaded, 1);
+    assert_eq!(marker.download_phase.started_at, first_start, "the version's download started with its first pass");
+    assert!(marker.download_phase.completed_at.is_none());
+}
+
+#[test]
+fn test_forget_download_drops_a_damaged_file_and_recounts() {
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    marker.file_downloaded("label.jsonl.xz", 2048);
+    marker.file_bytes_verified("label.jsonl.xz", "label-checksum");
+
+    marker.forget_download("artist.jsonl.xz");
+
+    assert_eq!(marker.recorded_checksum("artist.jsonl.xz"), None);
+    assert_eq!(marker.recorded_checksum("label.jsonl.xz"), Some("label-checksum"));
+    assert_eq!(marker.download_phase.files_downloaded, 1);
+    assert_eq!(marker.download_phase.bytes_downloaded, 2048);
+}
+
+#[test]
+fn test_failed_redownload_restarts_or_resumes_on_the_next_run() {
+    // A download of a damaged file that fails leaves the download phase Failed. With nothing
+    // processed yet the next run starts over; with a completed file it resumes.
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_download(4);
+    marker.fail_download("downloading damaged dump files again failed: HTTP 503".to_string());
+    assert_eq!(marker.download_phase.status, PhaseStatus::Failed);
+    assert_eq!(marker.download_phase.errors.len(), 1);
+    assert_eq!(marker.should_process(), ProcessingDecision::Reprocess);
+
+    let mut marker = marker_with_processed_file("artist.jsonl.xz", "checksum-on-disk", 500);
+    marker.start_download(4);
+    marker.fail_download("downloading damaged dump files again failed: HTTP 503".to_string());
+    assert_eq!(marker.should_process(), ProcessingDecision::Continue);
+}
+
+#[test]
 fn test_unknown_provenance_keeps_completed() {
     // A marker written before source_checksum existed has unknown provenance; leave it alone
     // rather than speculatively re-processing every file on the next run.
@@ -626,6 +691,31 @@ fn test_legacy_marker_json_without_checksums_loads() {
 
     assert!(marker.download_phase.downloads_by_file["artist.jsonl.xz"].checksum.is_none());
     assert!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].source_checksum.is_none());
+    // Nor do they carry skipped-line counts; those default to none skipped.
+    assert_eq!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].skipped_lines, 0);
+    assert!(marker.processing_phase.progress_by_file["artist.jsonl.xz"].first_skipped_lines.is_empty());
+    assert_eq!(marker.processing_phase.skipped_lines, 0);
+}
+
+#[test]
+fn test_record_skipped_lines_is_kept_per_file_and_totalled() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("artist.jsonl.xz");
+    marker.start_file_processing("label.jsonl.xz");
+
+    marker.record_skipped_lines("artist.jsonl.xz", 3, &[3, 6, 9]);
+    marker.record_skipped_lines("label.jsonl.xz", 1, &[42]);
+
+    let artist = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    assert_eq!(artist.skipped_lines, 3);
+    assert_eq!(artist.first_skipped_lines, vec![3, 6, 9]);
+    assert_eq!(marker.processing_phase.skipped_lines, 4);
+
+    // Survives a save/load round trip, which is how operators read it.
+    let json = serde_json::to_string(&marker).unwrap();
+    let loaded: StateMarker = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.processing_phase.progress_by_file["label.jsonl.xz"].first_skipped_lines, vec![42]);
+    assert_eq!(loaded.processing_phase.skipped_lines, 4);
 }
 
 // ── durable save ────────────────────────────────────────────────────
@@ -691,4 +781,63 @@ fn test_summary_with_legacy_masters_key_still_loads() {
     assert_eq!(summary.overall_status, PhaseStatus::Completed);
     assert_eq!(summary.files_by_type.len(), 3);
     assert_eq!(summary.files_by_type["artists"], PhaseStatus::Completed);
+}
+
+/// The batcher records what was read and the publisher what was confirmed; neither overwrites
+/// the other, and completing a file never fills `messages_published` in from the record count.
+#[test]
+fn test_records_and_confirmed_messages_are_recorded_separately() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("release.jsonl.xz");
+
+    marker.update_file_records("release.jsonl.xz", 5);
+    marker.record_published("release.jsonl.xz", 2, 1);
+    marker.update_file_records("release.jsonl.xz", 5);
+
+    let file = &marker.processing_phase.progress_by_file["release.jsonl.xz"];
+    assert_eq!((file.records_extracted, file.messages_published, file.batches_sent), (5, 2, 1));
+    assert_eq!(marker.processing_phase.records_extracted, 5);
+    assert_eq!(marker.publishing_phase.messages_published, 2);
+    assert_eq!(marker.publishing_phase.batches_sent, 1);
+    assert_eq!(marker.publishing_phase.status, PhaseStatus::InProgress);
+
+    let mut unconfirmed = StateMarker::new("20260101".to_string());
+    unconfirmed.start_file_processing("label.jsonl.xz");
+    unconfirmed.complete_file_processing("label.jsonl.xz", 7);
+    assert_eq!(unconfirmed.processing_phase.progress_by_file["label.jsonl.xz"].messages_published, 0, "nothing was confirmed");
+}
+
+#[test]
+fn test_a_failed_file_is_marked_failed_and_stays_pending() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing("release.jsonl.xz");
+    marker.record_processing_error("release.jsonl.xz: reading the file failed".to_string());
+
+    marker.fail_file_processing("release.jsonl.xz");
+
+    assert_eq!(marker.processing_phase.progress_by_file["release.jsonl.xz"].status, PhaseStatus::Failed);
+    assert_eq!(marker.summary.files_by_type["releases"], PhaseStatus::Failed);
+    assert_eq!(marker.processing_phase.errors, vec!["release.jsonl.xz: reading the file failed".to_string()]);
+    assert_eq!(marker.pending_files(&["release.jsonl.xz".to_string()]), vec!["release.jsonl.xz".to_string()]);
+}
+
+/// Every phase's `errors` keeps the newest `MAX_PHASE_ERRORS` messages, oldest dropped first.
+#[test]
+fn test_phase_errors_are_bounded_to_the_most_recent() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    for n in 0..MAX_PHASE_ERRORS + 5 {
+        marker.record_processing_error(format!("processing {n}"));
+        marker.record_publishing_error(format!("publishing {n}"));
+        marker.fail_download(format!("download {n}"));
+    }
+
+    for (errors, what) in [
+        (&marker.processing_phase.errors, "processing"),
+        (&marker.publishing_phase.errors, "publishing"),
+        (&marker.download_phase.errors, "download"),
+    ] {
+        assert_eq!(errors.len(), MAX_PHASE_ERRORS, "{what}");
+        assert_eq!(errors.first(), Some(&format!("{what} 5")));
+        assert_eq!(errors.last(), Some(&format!("{what} {}", MAX_PHASE_ERRORS + 4)));
+    }
 }

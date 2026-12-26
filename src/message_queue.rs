@@ -39,7 +39,7 @@ const PUBLISH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// Scope limit: `mandatory` only detects total unroutability. If one consumer has
 /// declared and bound its queue but another has not, the message is routable and this
 /// check passes — partial-consumer loss is out of scope here.
-fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, String)>) -> Result<()> {
+pub(crate) fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, String)>) -> Result<()> {
     if let Some((reply_code, reply_text)) = returned {
         return Err(anyhow::anyhow!(
             "Message to exchange '{}' was returned as unroutable ({} {}) — no consumer queue is bound",
@@ -56,18 +56,60 @@ fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, S
     Ok(())
 }
 
+/// A batch the broker did not confirm in full.
+///
+/// Messages are published and confirmed one at a time, in order, so the first `confirmed`
+/// messages of the batch reached the broker and the rest did not: the one that failed was
+/// nacked, returned as unroutable or not confirmed in time, and those after it were never sent.
+#[derive(Debug, thiserror::Error)]
+#[error("{confirmed} message(s) of the batch confirmed, then: {cause:#}")]
+pub struct BatchPublishError {
+    pub confirmed: u64,
+    pub cause: anyhow::Error,
+}
+
+impl BatchPublishError {
+    /// A failure before any message of the batch was confirmed.
+    pub fn none_confirmed(cause: anyhow::Error) -> Self {
+        Self { confirmed: 0, cause }
+    }
+}
+
+/// Publish each message of a batch with `publish_one`, stopping at the first failure, and count
+/// the messages `publish_one` confirmed.
+pub(crate) async fn publish_each<F, Fut>(messages: Vec<DataMessage>, mut publish_one: F) -> std::result::Result<(), BatchPublishError>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    // Every message before the one at `confirmed` was confirmed.
+    for (confirmed, message) in (0u64..).zip(messages) {
+        let result = match serde_json::to_vec(&Message::Data(message)).context("Failed to serialize message") {
+            Ok(payload) => publish_one(payload).await,
+            Err(e) => Err(e),
+        };
+        if let Err(cause) = result {
+            return Err(BatchPublishError { confirmed, cause });
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait MessagePublisher: Send + Sync {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()>;
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()>;
-    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()>;
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()>;
+    /// Publish a batch, confirming each message. On failure the error says how many of the
+    /// batch's messages the broker confirmed before it.
+    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError>;
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
     async fn send_extraction_complete(
         &self,
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
+        skipped_line_counts: std::collections::HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()>;
     async fn close(&self) -> Result<()>;
@@ -144,7 +186,7 @@ impl MessageQueue {
                     if retry_count >= self.max_retries {
                         return Err(e).context("Failed to connect to AMQP broker after retries");
                     }
-                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {}", retry_count, self.max_retries, e);
+                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {:#}", retry_count, self.max_retries, e);
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
@@ -306,8 +348,8 @@ impl MessagePublisher for MessageQueue {
         self.publish_payload(&channel, &exchange_name, &payload).instrument(span).await
     }
 
-    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
-        let channel = self.get_channel().await?;
+    async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError> {
+        let channel = self.get_channel().await.map_err(BatchPublishError::none_confirmed)?;
         let exchange_name = self.exchange_name(data_type);
 
         // One PRODUCER span per BATCH, not per message: a monthly dump is O(100M) records
@@ -315,26 +357,24 @@ impl MessagePublisher for MessageQueue {
         // the batch is injected with this span's context.
         let span = telemetry::publish_span(&exchange_name);
 
-        async move {
-            for message in messages {
-                let payload = serde_json::to_vec(&Message::Data(message)).context("Failed to serialize message")?;
-
-                self.publish_payload(&channel, &exchange_name, &payload).await?;
-            }
-
-            Ok(())
-        }
-        .instrument(span)
-        .await
+        let (channel, exchange_name) = (&channel, exchange_name.as_str());
+        publish_each(messages, move |payload| async move { self.publish_payload(channel, exchange_name, &payload).await })
+            .instrument(span)
+            .await
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()> {
-        let message =
-            FileCompleteMessage { data_type: data_type.to_string(), timestamp: chrono::Utc::now(), total_processed, file: file_name.to_string() };
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+        let message = FileCompleteMessage {
+            data_type: data_type.to_string(),
+            timestamp: chrono::Utc::now(),
+            total_processed,
+            file: file_name.to_string(),
+            skipped_lines,
+        };
 
         self.publish(Message::FileComplete(message), data_type).await?;
 
-        info!("🎉 File processing complete for {}! Total records processed: {}", data_type, total_processed);
+        info!("🎉 File processing complete for {}! Total records processed: {}, lines skipped: {}", data_type, total_processed, skipped_lines);
 
         Ok(())
     }
@@ -344,9 +384,11 @@ impl MessagePublisher for MessageQueue {
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
+        skipped_line_counts: std::collections::HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()> {
-        let message = ExtractionCompleteMessage { version: version.to_string(), timestamp: chrono::Utc::now(), started_at, record_counts };
+        let message =
+            ExtractionCompleteMessage { version: version.to_string(), timestamp: chrono::Utc::now(), started_at, record_counts, skipped_line_counts };
 
         // Publish to specified data type exchanges so every consumer queue receives it
         // Attempt all exchanges before returning, so a single failure doesn't prevent
@@ -354,8 +396,8 @@ impl MessagePublisher for MessageQueue {
         let mut errors = Vec::new();
         for data_type in data_types {
             if let Err(e) = self.publish(Message::ExtractionComplete(message.clone()), *data_type).await {
-                error!("❌ Failed to send extraction_complete to {}: {}", data_type, e);
-                errors.push(format!("{}: {}", data_type, e));
+                error!("❌ Failed to send extraction_complete to {}: {:#}", data_type, e);
+                errors.push(format!("{}: {:#}", data_type, e));
             }
         }
 
@@ -380,13 +422,13 @@ impl MessagePublisher for MessageQueue {
         if let Some(channel) = self.channel.write().await.take()
             && let Err(e) = channel.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP channel cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP channel cleanly: {:#}", e);
         }
 
         if let Some(conn) = self.connection.write().await.take()
             && let Err(e) = conn.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP connection cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP connection cleanly: {:#}", e);
         }
 
         info!("🔌 AMQP connection closed");

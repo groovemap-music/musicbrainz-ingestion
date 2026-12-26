@@ -10,7 +10,8 @@ them without contacting MusicBrainz or requiring a live dump.
 | Retry and backoff | A post-connect download failure receives at most three attempts, with exponential waits of 2 seconds then 4 seconds in production. HTTP 429/503 handling remains inside the polite HTTP client and does not consume these attempts. |
 | Partial cleanup | Each attempt streams extraction into a sibling `.tmp`. Any network, extraction, or checksum failure removes it, and unverified bytes never appear at the final path. |
 | Restart and resume | A failed tarball restarts from byte zero without a `Range` request. Across process restarts, each atomically published entity is skipped, while a leftover `.tmp` is discarded and reacquired. |
-| Integrity | `SHA256SUMS` is required. The complete upstream `.tar.xz` byte stream is hashed, including bytes after the selected tar entry, and the extracted entity is published only after the digest matches. |
+| Integrity | `SHA256SUMS` is required. The complete upstream `.tar.xz` byte stream is hashed, including bytes after the selected tar entry, and the extracted entity is published only after the digest matches. The written `.jsonl.xz` is hashed too, and its SHA-256 is returned to the pipeline, which checks the local file against it before every read and downloads the file again if it changed. |
+| Shutdown | A SIGTERM or Ctrl+C stops the download at once: between body chunks, and during a request, a 429/503 wait or a retry backoff. It is not retried, the `.tmp` is removed, and the run ends cleanly (exit 0, no failure cooldown). The next run resumes from the last published entity. |
 | Terminal error | Exhaustion returns an error that names the entity and retains the final timeout, HTTP status, extraction, or checksum cause. |
 
 ## Comparison with discogs-ingestion

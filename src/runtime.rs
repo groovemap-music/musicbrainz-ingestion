@@ -5,17 +5,16 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 
 use crate::message_queue::{MessagePublisher, MessageQueue};
-use crate::state_marker::StateMarker;
+use crate::state_marker::{MAX_PHASE_ERRORS, StateMarker};
 use crate::telemetry;
 use crate::types::{DataMessage, DataType, ExtractionProgress};
 
@@ -43,8 +42,26 @@ pub struct ExtractorState {
     pub last_extraction_time: HashMap<DataType, Instant>,
     pub completed_files: HashSet<String>,
     pub active_connections: HashMap<DataType, String>,
+    /// Errors this run: failed parses, batches and publishes, and files or versions failed
+    /// for any other reason. Raise it with [`ExtractorState::record_error`].
     pub error_count: u64,
+    /// The newest error messages this run (at most [`MAX_PHASE_ERRORS`]), reported on `/health`.
+    pub recent_errors: VecDeque<String>,
+    /// Unparsable dump lines skipped this run, per entity type. Reported on `/health` and
+    /// `/metrics` so dropped lines are visible without OpenTelemetry.
+    pub skipped_lines: ExtractionProgress,
     pub extraction_status: ExtractionStatus,
+}
+
+impl ExtractorState {
+    /// Count one error and keep its message among the run's recent errors.
+    pub fn record_error(&mut self, message: String) {
+        self.error_count += 1;
+        if self.recent_errors.len() == MAX_PHASE_ERRORS {
+            self.recent_errors.pop_front();
+        }
+        self.recent_errors.push_back(message);
+    }
 }
 
 /// Lifecycle status of the extraction process.
@@ -129,11 +146,11 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
                 if total_records.is_multiple_of(state_save_interval as u64) && total_records != last_state_save {
                     last_state_save = total_records;
                     let mut marker = state_marker.lock().await;
-                    marker.update_file_progress(&file_name, total_records, total_records, total_batches);
+                    marker.update_file_records(&file_name, total_records);
                     if let Err(e) = marker.save(&marker_path).await {
-                        warn!("⚠️ Failed to save state marker progress: {}", e);
+                        warn!("⚠️ Failed to save state marker progress: {:#}", e);
                     } else {
-                        debug!("💾 Saved state marker progress: {} records, {} batches for {}", total_records, total_batches, file_name);
+                        debug!("💾 Saved state marker progress: {} records for {}", total_records, file_name);
                     }
                 }
 
@@ -160,37 +177,81 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
         }
     }
 
-    // Save final state marker with accurate batch count
+    debug!("📦 Batched {} {} records into {} batches", total_records, data_type, total_batches);
+
+    // Save the final record count. Published messages and batches are the publisher's to
+    // record: only it knows what the broker confirmed.
     {
         let mut marker = state_marker.lock().await;
-        marker.update_file_progress(&file_name, total_records, total_records, total_batches);
+        marker.update_file_records(&file_name, total_records);
         if let Err(e) = marker.save(&marker_path).await {
-            warn!("⚠️ Failed to save final state marker progress: {}", e);
+            warn!("⚠️ Failed to save final state marker progress: {:#}", e);
         }
     }
 
     Ok(())
 }
 
+/// Where the publisher records what the broker confirmed.
+pub struct PublisherConfig {
+    pub data_type: DataType,
+    pub state: Arc<RwLock<ExtractorState>>,
+    pub state_marker: Arc<tokio::sync::Mutex<StateMarker>>,
+    pub marker_path: PathBuf,
+    pub file_name: String,
+    pub state_save_interval: usize,
+}
+
 /// Publish provider batches through the message-publisher port.
-pub async fn message_publisher(
-    mut receiver: mpsc::Receiver<Vec<DataMessage>>,
-    mq: Arc<dyn MessagePublisher>,
-    data_type: DataType,
-    state: Arc<RwLock<ExtractorState>>,
-) -> Result<()> {
+///
+/// After each batch the file's `messages_published` in the state marker is set to the number
+/// of messages the broker has confirmed, and `batches_sent` to the batches it confirmed in
+/// full; the marker is saved every `state_save_interval` confirmed messages. A batch that
+/// fails part-way through counts only the messages confirmed before the failure, and ends
+/// the publisher with an error.
+pub async fn message_publisher(mut receiver: mpsc::Receiver<Vec<DataMessage>>, mq: Arc<dyn MessagePublisher>, config: PublisherConfig) -> Result<()> {
+    let PublisherConfig { data_type, state, state_marker, marker_path, file_name, state_save_interval } = config;
+    let save_interval = state_save_interval.max(1) as u64;
+    let mut confirmed = 0u64;
+    let mut batches = 0u64;
+    let mut last_saved = 0u64;
+
     while let Some(batch) = receiver.recv().await {
-        match mq.publish_batch(batch, data_type).await {
-            Ok(_) => {
+        let size = batch.len() as u64;
+        let failure = match mq.publish_batch(batch, data_type).await {
+            Ok(()) => {
+                confirmed += size;
+                batches += 1;
                 debug!("✅ Published batch to AMQP");
+                None
             }
             Err(e) => {
-                error!("❌ Failed to publish batch: {}", e);
-                telemetry::record_error(telemetry::Stage::Publish);
-                let mut s = state.write().await;
-                s.error_count += 1;
-                return Err(e).context("Failed to publish batch to AMQP");
+                confirmed += e.confirmed.min(size);
+                Some(e)
             }
+        };
+
+        {
+            let mut marker = state_marker.lock().await;
+            marker.record_published(&file_name, confirmed, batches);
+            if let Some(e) = &failure {
+                marker.record_publishing_error(format!("{file_name}: publishing failed after {confirmed} confirmed message(s): {:#}", e.cause));
+            }
+            if failure.is_none() && confirmed / save_interval > last_saved / save_interval {
+                last_saved = confirmed;
+                if let Err(e) = marker.save(&marker_path).await {
+                    warn!("⚠️ Failed to save state marker progress: {:#}", e);
+                } else {
+                    debug!("💾 Saved state marker progress: {} confirmed messages, {} batches for {}", confirmed, batches, file_name);
+                }
+            }
+        }
+
+        if let Some(e) = failure {
+            error!("❌ Failed to publish batch: {:#}", e);
+            telemetry::record_error(telemetry::Stage::Publish);
+            state.write().await.record_error(format!("{file_name}: publishing a batch failed: {e:#}"));
+            return Err(anyhow::Error::new(e)).context("Failed to publish batch to AMQP");
         }
     }
 
@@ -277,22 +338,6 @@ pub(crate) async fn wait_for_trigger(trigger: &Arc<tokio::sync::Mutex<Option<boo
 pub(crate) async fn reset_status_after_failed_check(state: &Arc<RwLock<ExtractorState>>) {
     let mut s = state.write().await;
     s.extraction_status = ExtractionStatus::Failed;
-}
-
-/// Spawn a task that watches `shutdown` and flips an `AtomicBool` when it fires.
-///
-/// `Notify::notified()` consumes its permit and `notify_waiters()` stores none, so long-running
-/// processing code cannot await the `Notify` directly without stealing the signal from the loop's
-/// outer `select!`. The monitor parks on the `Notify` once (before any multi-hour work) and records
-/// the shutdown in a flag that processing code polls between files without side effects.
-pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let flag_for_monitor = flag.clone();
-    tokio::spawn(async move {
-        shutdown.notified().await;
-        flag_for_monitor.store(true, Ordering::SeqCst);
-    });
-    flag
 }
 
 /// Decide the outcome of an initial (first-run) extraction from whether processing succeeded and
