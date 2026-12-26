@@ -32,7 +32,23 @@ does not publish, contact a live service, build an image, or perform a history r
 
 `hygiene` is a repository extension: the recipe from automation's
 [Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally),
-copied unchanged. It runs the publication-hygiene script that CI runs, fetched at the commit
+plus a pin guard. It runs the publication-hygiene script that CI runs, fetched at the commit
 `.github/workflows/ci.yml` pins `reusable-ci.yml` to. `just setup` fetches it (`just hygiene --fetch`)
 into the Git directory; `just check` runs it offline over the worktree and every commit not on
 `origin/main`. After a pin change, run `just setup` again; until then the recipe exits 2.
+
+## Automation pins
+
+Every `groovemap-music/automation` reference in `.github/workflows/` must read exactly
+`uses: .../<file>.yml@<40 lowercase hex> # vX.Y.Z` so Dependabot can move it release by release.
+`scripts/verify_automation_pin.py` parses that shape fail-closed (any other line naming the repository,
+backslashes, carriage returns, tabs, and quoted, flow, anchored or complex `uses:` syntax are errors) and,
+online, checks that the SHA is the commit the `# vX.Y.Z` tag peels to, using
+`git ls-remote https://github.com/groovemap-music/automation.git refs/tags/vX.Y.Z refs/tags/vX.Y.Z^{}`.
+It never resolves the SHA itself, which would also resolve fork commits. `just hygiene --fetch` runs the
+online check before fetching any automation code. `just check` stays offline and checks only the shape.
+
+The CI workflow's caller-owned `Automation pin` job runs the same verifier online on every pin
+(`contents: read`, no secrets, `actions/checkout` with `persist-credentials: false`). **Operator action:**
+add `Automation pin` to the required status checks in the repository ruleset, next to the reusable CI
+checks; this repository cannot change its own settings.

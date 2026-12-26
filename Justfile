@@ -87,15 +87,14 @@ hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
-    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
-      exit 2
-    fi
+    # The pin is parsed fail-closed, offline: '@<40 lowercase hex> # vX.Y.Z' on every automation reference.
+    pin="$(python3 -I -B scripts/verify_automation_pin.py --offline --only reusable-ci.yml --print-sha)" || exit 2
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
+        # Before fetching any automation code, confirm the pinned SHA is the commit its '# vX.Y.Z' tag peels to.
+        [[ "$(python3 -I -B scripts/verify_automation_pin.py --only reusable-ci.yml --print-sha)" == "$pin" ]] || exit 2
         mkdir -p "$cache"
         work="$(mktemp -d "$cache/fetch.XXXXXX")"
         trap 'rm -rf "$work"' EXIT

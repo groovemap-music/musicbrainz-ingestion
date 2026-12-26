@@ -1,2 +1,4 @@
 * @groovemap-music/maintainers
 
+/.github/workflows/ @groovemap-music/maintainers
+/scripts/verify_automation_pin.py @groovemap-music/maintainers
