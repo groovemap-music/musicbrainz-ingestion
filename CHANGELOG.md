@@ -3,6 +3,59 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.0 (2026-12-26)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments and callers. Each item says what to do.
+
+- **`POST /trigger` needs a bearer token, and the operations console's extraction button stops working until it sends one.** The request needs `Authorization: Bearer <token>`, where the token is `TRIGGER_TOKEN` or the contents of the file `TRIGGER_TOKEN_FILE` names. It answers `401` with a wrong or missing token, and `503` while no token is set, in which case it starts nothing. Set a token, and send it from every caller. The console's extraction button needs a catalog-api that sends the token; until one ships and passes the same token, the button fails against this release. `GET /health`, `GET /ready` and `GET /metrics` need no token.
+- **The control server binds `HEALTH_BIND`, loopback by default, and CORS is gone.** The default is `127.0.0.1`. The image sets `HEALTH_BIND=0.0.0.0` so a published port reaches it, so publish that port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. A browser page can no longer call the endpoints, because the service answers no cross-origin requests. The compose file now publishes the broker admin port (`15672`) and the health port (`8000`) on `127.0.0.1` only; change the mappings if you reach them from another host.
+- **Older dump versions are deleted once a version is processed.** After a version is fully processed and announced with `extraction_complete`, every version directory under `MUSICBRAINZ_ROOT` (named `YYYYMMDD-HHMMSS`) except the newest `MUSICBRAINZ_KEEP_VERSIONS` is deleted. The default is `1`, so only the version just processed is kept: every older dump directory is removed, and a directory newer than the one just processed is left alone. To keep more, set `MUSICBRAINZ_KEEP_VERSIONS` to a larger number, and copy out any older dump you need before upgrading. A value below `1` or that is not a whole number means `1`. A failed or interrupted run deletes nothing, so the previous version stays as the fallback until the new one finishes. Size the volume for `MUSICBRAINZ_KEEP_VERSIONS + 1` dumps, since the new dump downloads before the old one is deleted: two dumps at the default.
+- **One unparsable dump line now fails its file.** `MUSICBRAINZ_MAX_SKIPPED_LINES` defaults to `0`. Before, a line that did not parse was skipped and the file still completed. Now a file with any such line sends no `file_complete`, is not marked completed, and the version sends no `extraction_complete`, so the run reports failure. A line counts as unparsable when it is not valid JSON or is not a record: an object whose `id` is missing or is not a UUID-form MBID. The first five line numbers are logged at `warning` and kept in the state marker; the count is on `GET /health` and `GET /metrics`. The default is `0` because a consumer purges the rows an extraction did not refresh once `extraction_complete` arrives, so a dropped line would become a deleted row downstream. Raise the limit only after deciding those records may be lost.
+- **A version with a sharp drop in records, or an empty entity type, is no longer announced.** An entity type with 0 records, or whose count falls more than `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` (default `10`) below the last completed version's count, fails its file and the version sends no `extraction_complete`. The last announced counts are kept in `.mb_last_completed_counts.json` in `MUSICBRAINZ_ROOT`; until a version has been announced there is no baseline, and only the 0-record rule applies. If the drop is genuine (MusicBrainz did remove those records), set `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` to that dump version, for example `MUSICBRAINZ_ACCEPT_RECORD_COUNTS=20260101-000001`, and trigger a run. The refusal message names the exact value. It applies to that version only, and the accepted counts become the new baseline.
+- **`GET /health` answers `503` after a failed run.** The body says `"status":"unhealthy"` and `extraction_status: failed`, and it stays so until the next attempt starts. It used to answer `200`. A container health check (the image's `HEALTHCHECK` curls `/health` on `HEALTH_PORT`) now reports the container unhealthy while a run is failing. The service does not exit for it: a failed run after the first is retried by the service itself after 5 minutes, then 15 minutes, 1 hour, 3 hours, and every 6 hours, and `POST /trigger` starts one at once. A restart policy therefore acts only on the process exiting, which happens when the first run after startup fails (exit status 1). Do not restart on an unhealthy status alone: a restart does not make the retry sooner. Alert on it instead. An idle service waiting for its next check is `200`.
+- **`MAX_WORKERS` is removed and `PROGRESS_LOG_INTERVAL` is wired.** `MAX_WORKERS` did nothing; delete it from your environment. `PROGRESS_LOG_INTERVAL` now sets how many records pass between progress log lines (default `100000`, a positive integer; anything else logs a warning and uses the default).
+
+#### Other changes
+
+- **Record hashes and event shapes do not change for records that were published before, so consumers do not rewrite rows.** `sha256` is still computed over the record's final `data`, and `dump_version` sits outside the hash. The v1 contract gains two additive fields: `skipped_lines` on `file_complete` and `skipped_line_counts` (per entity type) on `extraction_complete`; a consumer that ignores unknown fields needs no change. Behaviour differs only for a line with no valid MBID `id`: it was published under the id `unknown`, and is now skipped and counted.
+- The four dump files are processed in a fixed order: artists, labels, release groups, releases.
+- A message counts as published only when the broker confirms it. A file is completed only when every record it read was confirmed; otherwise it is marked failed.
+- A failed run is retried by the service after a backoff instead of waiting for the 15-day check interval; a damaged local dump file is detected and downloaded again; SIGTERM stops the service at once during the failure cooldown and mid-download.
+- The service falls back to the newest complete dump version, and dump URLs are built from one normalised base.
+- Security: `rustix` is patched, and the build moves off yanked and unmaintained crates; `cargo audit` now fails on warnings.
+
+### Fix
+
+- **security**: patch rustix memory-safety advisory (#32)
+- **security**: update rustix to patched 1.1.6
+- **musicbrainz**: build dump URLs from one normalised base
+- **config**: wire PROGRESS_LOG_INTERVAL, drop the dead MAX_WORKERS, document MUSICBRAINZ_XZ_THREADS
+- **health**: report a failed run as unhealthy (503) and probe HEALTH_PORT in the image check
+- **deps**: move off yanked and unmaintained crates and fail the audit on warnings
+- **runtime**: count a message as published only when the broker confirms it
+- **cli**: list every environment variable in --help and log the banner as JSON
+- **musicbrainz**: process dump files in the fixed dependency order
+- **image**: build on the checked Rust toolchain and label Cargo.toml's version
+- **logging**: log the full anyhow error chain, and check for plain {} on errors
+- **musicbrainz**: fall back to the newest complete dump version
+- **health**: require a token for /trigger, drop CORS, and listen on loopback by default
+- **musicbrainz**: delete older dump versions once a version is processed
+- **musicbrainz**: retry a failed run after a backoff instead of the 15-day check interval
+- **musicbrainz**: verify local dump files and download damaged ones again
+- **musicbrainz**: never announce an empty or sharply shrunken entity type
+- **musicbrainz**: close the broker connection on every early return
+- **musicbrainz**: contact the broker and declare exchanges before downloading the dump
+- **quickstart**: pin images by digest and drop the unpublished latest tag
+- **compose**: publish the broker admin and health ports on loopback only
+- **shutdown**: exit at once on SIGTERM during the failure cooldown and mid-download
+- **parser**: skip dump lines that are not a record instead of publishing id "unknown"
+- **logging**: enable the binary's own tracing target in the log filter
+- **parser**: count unparsable dump lines and fail the file past a limit
+
 ## v0.5.1 (2026-12-07)
 
 ### Release notes
