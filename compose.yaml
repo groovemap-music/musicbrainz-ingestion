@@ -1,20 +1,25 @@
-# Set MUSICBRAINZ_INGESTION_IMAGE to ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>
-# (see the README Quick start). There is no :latest tag.
+# Set MUSICBRAINZ_INGESTION_IMAGE to ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>,
+# or to musicbrainz-ingestion:local after `just image` (see the README Quick start). There is no :latest tag.
 # Evaluation stack: a RabbitMQ broker with the four exchanges and one queue bound to all
-# of them, plus the published producer image. The producer publishes with `mandatory`, so
-# a run fails on its first message unless a queue is bound; the definitions file does that.
-# Ports are published on loopback only and the credentials are the documented defaults:
-# change them (and RABBITMQ_USERNAME/RABBITMQ_PASSWORD on the producer) before exposing this.
+# of them, plus the producer image. The producer publishes with `mandatory`, so a run fails
+# on its first message unless a queue is bound; deploy/rabbitmq-definitions.json does that.
+# RabbitMQ creates no user of its own when it loads definitions (not even `guest`), so
+# deploy/rabbitmq-compose-user.json defines the producer's default user, groovemap/groovemap.
+# Those credentials are weak on purpose and stay on this machine: AMQP (5672) is reachable only
+# on the Compose network, and the management UI and /health are published on loopback only.
+# Change the password in that file (and RABBITMQ_PASSWORD on the producer) before you publish
+# any of these ports beyond loopback.
 # Nothing here consumes the queue, so messages accumulate. Run a real consumer, or purge it.
+# `just quickstart-smoke` (and CI) runs this stack against a local fixture dump.
 services:
   rabbitmq:
     image: rabbitmq:4-management@sha256:d74949457982b2e9d353f8c983f6b490b3b19b83c75209761c338df4c886fc52
     environment:
-      RABBITMQ_DEFAULT_USER: groovemap
-      RABBITMQ_DEFAULT_PASS: groovemap
-      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbitmq_management load_definitions "/etc/rabbitmq/definitions.json"
+      # Loads every .json file in the directory: the user first, then the topology.
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbitmq_management load_definitions "/etc/rabbitmq/definitions"
     volumes:
-      - ./deploy/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./deploy/rabbitmq-compose-user.json:/etc/rabbitmq/definitions/10-user.json:ro
+      - ./deploy/rabbitmq-definitions.json:/etc/rabbitmq/definitions/20-topology.json:ro
     ports:
       - "127.0.0.1:15672:15672"
     healthcheck:
