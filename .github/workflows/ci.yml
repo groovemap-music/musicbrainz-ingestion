@@ -41,3 +41,21 @@ jobs:
       upload-codecov: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # The README's two Quick starts, for real: the image built from this commit, `docker compose up`,
+  # then the bring-your-own-broker commands, each against a small fixture dump served on the runner.
+  # It asserts every record and completion event in the queue, and contacts no live service.
+  quickstart-smoke:
+    name: Quick start smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image from this commit
+        run: docker build --build-arg "BUILD_VERSION=$(python3 -I -B scripts/check_image_build.py --cargo-version)" --tag musicbrainz-ingestion:local .
+      - name: Run both Quick starts against a local fixture dump
+        run: python3 -I -B scripts/quickstart_smoke.py --image musicbrainz-ingestion:local

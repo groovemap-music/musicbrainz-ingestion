@@ -1,0 +1,5 @@
+{
+  "vhosts": [{ "name": "/" }],
+  "users": [{ "name": "groovemap", "password": "groovemap", "tags": ["management"] }],
+  "permissions": [{ "user": "groovemap", "vhost": "/", "configure": ".*", "write": ".*", "read": ".*" }]
+}
