@@ -82,8 +82,18 @@ in front of each line:
 ```bash
 rabbitmqctl add_user groovemap "$RABBITMQ_PASSWORD"
 rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
+rabbitmqctl set_user_tags groovemap management   # optional: lets the producer check the bindings early
 rabbitmqctl import_definitions < deploy/rabbitmq-definitions.json
 ```
+
+The `management` tag is optional. With it, and the broker's management plugin on
+`RABBITMQ_MANAGEMENT_PORT`, the producer reads each exchange's bindings before it downloads
+anything and waits up to `RABBITMQ_BINDING_WAIT_SECS` (300 by default) for a queue to be bound,
+so a consumer that starts a little later does not fail the run. Past that wait it fails, naming
+the exchange, still before the download. Without the tag, or when the management API cannot be
+reached, the producer logs one warning that the check was skipped, and a missing binding shows
+only after the download, when the first message comes back unroutable. `management` is the least
+tag that works: it reads bindings and can change nothing.
 
 Then run the image (skip `docker pull` for an image you built):
 
@@ -128,13 +138,16 @@ code, see [Development](#development).
 
 ## Configuration
 
-All settings are environment variables; the service reads no configuration file. Unparsable
-numbers fall back to the default. `musicbrainz-ingestion --help` lists every variable with its
+All settings are environment variables; the service reads no configuration file. An unset or
+blank setting uses its default; a number or address that cannot be parsed stops startup with the
+setting's name and value. `musicbrainz-ingestion --help` lists every variable with its
 default and a one-line meaning; a test fails when the source reads one that `--help` omits.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RABBITMQ_HOST` / `RABBITMQ_PORT` | `rabbitmq` / `5672` | Broker address. |
+| `RABBITMQ_MANAGEMENT_PORT` | `15672` | Port of the broker's management API, on `RABBITMQ_HOST`, read with the broker credentials to check that a queue is bound to each exchange the run will publish to. If it cannot be read, the check is skipped with one warning. |
+| `RABBITMQ_BINDING_WAIT_SECS` | `300` | How long a run waits, before it downloads, for a queue to be bound to each of those exchanges, so a first start of the whole stack can bring its consumers up after the producer. A whole number of seconds; `0` checks once. Past the wait the run fails and is retried as any failed run. |
 | `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD` | `groovemap` / `groovemap` | Broker credentials. Set `<VAR>_FILE` to read the value from a file (for secrets). |
 | `RABBITMQ_OUTAGE_LIMIT_SECS` | `600` | How long a run keeps publishing again, with backoff, while the broker takes no messages (a restart, a lost connection, a resource alarm) before the file fails. One outage is timed from its start across the whole run. A whole number of seconds, `0` fails on the first such error; any other value stops startup. See [Stopping and broker outages](docs/extraction.md#stopping-and-broker-outages). |
 | `MUSICBRAINZ_ROOT` | `/musicbrainz-data` | Where dumps and state markers are stored. |
@@ -276,6 +289,9 @@ mise install
 just setup
 just check
 ```
+
+No mise? `just test`, `just lint`, `just format-check` and `just build-check` work with plain
+cargo and the pinned Rust toolchain; only `just check` needs mise and the tools it installs.
 
 Use `just contract` after changing `contracts/catalog-events/definitions/musicbrainz.json`.
 `just image` builds `musicbrainz-ingestion:local`; `just release-dry-run` prepares local

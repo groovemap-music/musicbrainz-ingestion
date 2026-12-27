@@ -15,6 +15,9 @@ pub mod state_marker;
 pub mod telemetry;
 pub mod types;
 
+#[cfg(test)]
+mod test_logging;
+
 // Stable MusicBrainz provider entry points.
 pub use musicbrainz::downloader as musicbrainz_downloader;
 pub use musicbrainz::jsonl_parser;

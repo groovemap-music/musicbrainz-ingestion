@@ -54,9 +54,27 @@ pub struct ExtractorState {
     pub extraction_status: ExtractionStatus,
 }
 
+/// `message` with the `user:password@` part of every `scheme://user:password@host` removed.
+pub fn redact_url_credentials(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let authority_end = tail.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c == '"').unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(authority_end);
+        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl ExtractorState {
     /// Count one error and keep its message among the run's recent errors.
     pub fn record_error(&mut self, message: String) {
+        // `/health` needs no token, so the credentials of a URL in an error never reach it.
+        let message = redact_url_credentials(&message);
         self.error_count += 1;
         if self.recent_errors.len() == MAX_PHASE_ERRORS {
             self.recent_errors.pop_front();

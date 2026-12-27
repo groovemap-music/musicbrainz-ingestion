@@ -70,17 +70,29 @@ impl HealthServer {
             .with_state((self.state.clone(), self.trigger.clone()))
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
-        let app = self.router();
-
+    /// Take the control port. Done before the service starts working, so a taken port stops it
+    /// at once with the cause instead of leaving a service that runs without `/health` and
+    /// `/trigger`.
+    pub async fn bind(&self) -> anyhow::Result<tokio::net::TcpListener> {
         let addr = SocketAddr::new(self.bind, self.port);
-        info!("🏥 Health server listening on {}", addr);
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("Cannot bind the control server to {addr}: {e}"))?;
+        info!("🏥 Health server listening on {}", listener.local_addr().unwrap_or(addr));
+        Ok(listener)
+    }
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app).await.map_err(|e| {
+    /// Serve on a listener taken with [`HealthServer::bind`].
+    pub async fn serve(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        axum::serve(listener, self.router()).await.map_err(|e| {
             error!("Health server error: {:#}", e);
             e.into()
         })
+    }
+
+    pub async fn run(self) -> anyhow::Result<()> {
+        let listener = self.bind().await?;
+        self.serve(listener).await
     }
 }
 

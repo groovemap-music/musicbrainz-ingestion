@@ -78,8 +78,19 @@ async fn main() -> Result<()> {
     let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
         .with_bind(config.health_bind)
         .with_trigger_token(config.trigger_token.clone());
+    // Take the port before any work starts: a taken port is a configuration error, and a service
+    // that runs without /health or /trigger would only fail its health check forever.
+    let health_listener = match health_server.bind().await {
+        Ok(listener) => listener,
+        Err(e) => {
+            error!("❌ {:#}", e);
+            telemetry::shutdown_metrics(meter_provider).await;
+            telemetry::shutdown_traces(trace_provider).await;
+            std::process::exit(1);
+        }
+    };
     let health_handle = tokio::spawn(async move {
-        if let Err(e) = health_server.run().await {
+        if let Err(e) = health_server.serve(health_listener).await {
             error!("❌ Health server error: {:#}", e);
         }
     });
@@ -272,3 +283,8 @@ fn build_tracing_filter(log_level: &str) -> String {
 #[cfg(test)]
 #[path = "tests/main_tests.rs"]
 mod tests;
+
+// The same capture helper the library's tests use.
+#[cfg(test)]
+#[path = "test_logging.rs"]
+mod test_logging;

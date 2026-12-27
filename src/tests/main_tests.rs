@@ -58,7 +58,7 @@ fn test_build_tracing_filter_enables_binary_events() {
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(build_tracing_filter("WARNING")))
         .with(capture.clone());
-    tracing::subscriber::with_default(subscriber, || {
+    crate::test_logging::with_default(subscriber, || {
         tracing::error!(target: BINARY_LOG_TARGET, "binary error");
         tracing::info!(target: BINARY_LOG_TARGET, "binary info, below WARNING");
     });

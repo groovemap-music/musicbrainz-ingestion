@@ -513,3 +513,17 @@ async fn test_health_handler_reports_failed_run_as_unhealthy() {
     assert_eq!(json.0["extraction_status"], "failed");
     assert_eq!(json.0["errors"][0], "publish failed");
 }
+
+/// A control port that is already taken is an error at bind time, naming the address, so the
+/// service can stop at once instead of running without `/health` and `/trigger`.
+#[tokio::test]
+async fn test_bind_fails_when_the_port_is_taken() {
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let server = HealthServer::new(port, Arc::new(RwLock::new(ExtractorState::default())), Arc::new(Mutex::new(None::<bool>)));
+
+    let err = server.bind().await.unwrap_err();
+
+    let message = format!("{err:#}");
+    assert!(message.contains(&format!("127.0.0.1:{port}")) && message.contains("in use"), "{message}");
+}

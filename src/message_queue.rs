@@ -64,20 +64,34 @@ pub struct Unroutable {
     pub reply_text: String,
 }
 
+/// No queue is bound to an exchange the producer declared, so nothing it publishes would reach a
+/// consumer. Like [`Unroutable`], publishing again cannot help until a consumer declares and binds
+/// its queue.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "No queue is bound to exchange '{exchange}': nothing published to it would reach a consumer. Declare the consumer queue and bind it to the exchange (the consumer service does this when it starts; see the README's broker setup)"
+)]
+pub struct NoQueueBound {
+    pub exchange: String,
+}
+
 /// Whether publishing again could succeed where `cause` failed: anything but a message the
 /// broker returned as unroutable (see [`Unroutable`]). A connection that dropped, a channel that
 /// closed, a nack and a confirm that timed out all happen while a broker restarts or sits under
 /// a resource alarm, and clear up once it is back.
 pub fn is_transient(cause: &anyhow::Error) -> bool {
-    !cause.chain().any(|e| e.is::<Unroutable>())
+    !cause.chain().any(|e| e.is::<Unroutable>() || e.is::<NoQueueBound>())
 }
 
 /// A batch the broker did not confirm in full.
 ///
-/// Messages are published and confirmed one at a time, in order, so the first `confirmed`
-/// messages of the batch reached the broker and the rest did not: the one that failed was
-/// nacked, returned as unroutable or not confirmed in time, and those after it were never sent.
-/// `unsent` gives those back, the failed one first, so the caller can publish them again.
+/// The messages of a batch are sent one after the other without waiting, and their confirms are
+/// collected together afterwards. Each message is confirmed or not on its own: `confirmed` counts
+/// the ones the broker acked and routed, and `unsent` gives back every other one, in the order of
+/// the batch, so the caller can publish exactly those again. A message is never in both, so a
+/// message the broker confirmed is not sent twice, and one it refused or dropped is not lost. A
+/// message whose confirm was lost, not refused, may have reached the broker, so publishing it
+/// again can deliver it twice; consumers treat a record they already hold as a no-op.
 #[derive(Debug, thiserror::Error)]
 #[error("{confirmed} message(s) of the batch confirmed, then: {cause:#}")]
 pub struct BatchPublishError {
@@ -99,40 +113,86 @@ impl BatchPublishError {
     }
 }
 
-/// Publish each message of a batch with `publish_one`, stopping at the first failure, and count
-/// the messages `publish_one` confirmed. On failure the error gives back the message that failed
-/// and every one after it.
-pub(crate) async fn publish_each<F, Fut>(messages: Vec<DataMessage>, mut publish_one: F) -> std::result::Result<(), BatchPublishError>
+/// Publish a batch with `send`, which writes one payload to the broker and returns the future of
+/// that message's confirm, and count the messages the broker confirmed.
+///
+/// Every message is sent before any confirm is awaited, so a batch costs one round trip to the
+/// broker instead of one per message. The confirms are then awaited together, each on its own.
+/// A message whose send failed ends the sending (the connection is gone, so the rest would fail
+/// too); it and every message after it are given back unsent, and the confirms of the messages
+/// sent before it are still collected, so none of those is sent again.
+pub(crate) async fn publish_pipelined<S, SF, CF>(messages: Vec<DataMessage>, mut send: S) -> std::result::Result<(), BatchPublishError>
 where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    S: FnMut(Vec<u8>) -> SF,
+    SF: std::future::Future<Output = Result<CF>>,
+    CF: std::future::Future<Output = Result<()>>,
 {
-    let mut pending = messages.into_iter();
-    // Every message before the one at `confirmed` was confirmed.
-    let mut confirmed = 0u64;
-    while let Some(message) = pending.next() {
-        let message = Message::Data(message);
-        let result = match serde_json::to_vec(&message).context("Failed to serialize message") {
-            Ok(payload) => publish_one(payload).await,
+    let mut in_flight = Vec::with_capacity(messages.len());
+    let mut unsent: Vec<(usize, DataMessage)> = Vec::new();
+    let mut cause: Option<anyhow::Error> = None;
+    // Keep the most useful cause: a message the broker returned as unroutable cannot clear up by
+    // publishing again, so it wins over a nack or a lost connection.
+    let note = |cause: &mut Option<anyhow::Error>, new: anyhow::Error| {
+        if cause.as_ref().is_none_or(|old| is_transient(old) && !is_transient(&new)) {
+            *cause = Some(new);
+        }
+    };
+
+    for (index, message) in messages.into_iter().enumerate() {
+        if cause.is_some() {
+            unsent.push((index, message));
+            continue;
+        }
+        let wrapped = Message::Data(message);
+        let sent = match serde_json::to_vec(&wrapped).context("Failed to serialize message") {
+            Ok(payload) => send(payload).await,
             Err(e) => Err(e),
         };
-        if let Err(cause) = result {
-            let Message::Data(failed) = message else { unreachable!("wrapped as Message::Data above") };
-            let unsent = std::iter::once(failed).chain(pending).collect();
-            return Err(BatchPublishError { confirmed, unsent, cause });
+        let Message::Data(message) = wrapped else { unreachable!("wrapped as Message::Data above") };
+        match sent {
+            Ok(confirm) => in_flight.push((index, message, confirm)),
+            Err(e) => {
+                note(&mut cause, e);
+                unsent.push((index, message));
+            }
         }
-        confirmed += 1;
     }
-    Ok(())
+
+    let mut confirmed = 0u64;
+    for (index, message, confirm) in in_flight {
+        match confirm.await {
+            Ok(()) => confirmed += 1,
+            Err(e) => {
+                note(&mut cause, e);
+                unsent.push((index, message));
+            }
+        }
+    }
+
+    match cause {
+        None => Ok(()),
+        Some(cause) => {
+            unsent.sort_by_key(|(index, _)| *index);
+            Err(BatchPublishError { confirmed, unsent: unsent.into_iter().map(|(_, m)| m).collect(), cause })
+        }
+    }
 }
 
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait MessagePublisher: Send + Sync {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()>;
+    /// Fail if no queue is bound to the exchange of `data_type`, so a missing consumer queue
+    /// shows before the download starts instead of after it. It asks the broker's management API
+    /// (on `management_port`), because AMQP cannot list bindings and any probe message would reach
+    /// the consumers. When the broker cannot be asked (no management plugin, or this user may not
+    /// read it) the check is skipped and the first publish's `mandatory` return stays the guard.
+    async fn check_bindings(&self, _data_type: DataType, _management_port: u16) -> Result<()> {
+        Ok(())
+    }
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()>;
-    /// Publish a batch, confirming each message. On failure the error says how many of the
-    /// batch's messages the broker confirmed before it.
+    /// Publish a batch and wait for its confirms together. On failure the error says how many of
+    /// the batch's messages the broker confirmed and gives back the others.
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError>;
     async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
     async fn send_extraction_complete(
@@ -153,6 +213,8 @@ pub struct MessageQueue {
     url: String,
     max_retries: u32,
     exchange_prefix: String,
+    /// Whether the skipped binding check has been reported on this connection.
+    binding_check_skipped: std::sync::atomic::AtomicBool,
 }
 
 impl MessageQueue {
@@ -173,6 +235,7 @@ impl MessageQueue {
             url: normalized_url,
             max_retries,
             exchange_prefix: exchange_prefix.to_string(),
+            binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
         };
 
         mq.connect().await?;
@@ -226,7 +289,11 @@ impl MessageQueue {
     }
 
     async fn try_connect(&self) -> Result<()> {
-        let conn = Connection::connect(&self.url, ConnectionProperties::default()).await.context("Failed to establish AMQP connection")?;
+        // lapin's error already prints its cause (and lists it again as its source), so the cause
+        // is formatted once here instead of chained: "IO error: Connection refused", not twice.
+        let conn = Connection::connect(&self.url, ConnectionProperties::default())
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to establish AMQP connection: {e}"))?;
 
         let channel = conn.create_channel().await.context("Failed to create AMQP channel")?;
 
@@ -267,11 +334,22 @@ impl MessageQueue {
     /// while withholding acks, so an unbounded await never resolves. Timing out
     /// turns the wedge into an error the caller can count and retry, and lets
     /// the task fail cleanly instead of parking the whole pipeline.
+    #[cfg(test)]
     async fn await_confirm<F>(confirm_future: F) -> Result<Confirmation>
     where
         F: std::future::Future<Output = lapin::Result<Confirmation>>,
     {
-        match tokio::time::timeout(PUBLISH_CONFIRM_TIMEOUT, confirm_future).await {
+        Self::await_confirm_until(confirm_future, tokio::time::Instant::now() + PUBLISH_CONFIRM_TIMEOUT).await
+    }
+
+    /// [`MessageQueue::await_confirm`] with the deadline fixed by the caller, so the confirms of a
+    /// batch each get [`PUBLISH_CONFIRM_TIMEOUT`] from when their message was sent, and a stalled
+    /// broker costs the batch one timeout, not one per message.
+    async fn await_confirm_until<F>(confirm_future: F, deadline: tokio::time::Instant) -> Result<Confirmation>
+    where
+        F: std::future::Future<Output = lapin::Result<Confirmation>>,
+    {
+        match tokio::time::timeout_at(deadline, confirm_future).await {
             Ok(result) => result.context("Failed to confirm message delivery"),
             Err(_) => {
                 error!("❌ Publisher confirm timed out after {:?} — broker may be under a resource alarm", PUBLISH_CONFIRM_TIMEOUT);
@@ -291,32 +369,91 @@ impl MessageQueue {
         BasicPublishOptions { mandatory: true, ..Default::default() }
     }
 
-    /// Publish one already-serialized payload and require both a broker ack and proof
-    /// that the message was routable.
-    async fn publish_payload(&self, channel: &Channel, exchange_name: &str, payload: &[u8]) -> Result<()> {
+    /// Write one already-serialized payload to the broker and return the future of its confirm,
+    /// which requires both a broker ack and proof that the message was routable. The confirm is
+    /// not awaited here, so a batch can send every message before it waits for any of them.
+    async fn send_payload(
+        &self,
+        channel: &Channel,
+        exchange_name: &str,
+        payload: &[u8],
+    ) -> Result<impl std::future::Future<Output = Result<()>> + use<>> {
         let publish = channel
             .basic_publish(exchange_name.into(), "".into(), Self::publish_options(), payload, Self::message_properties())
             .await
             .context("Failed to publish message")?;
 
-        // Time only the confirm wait, not serialization or the basic_publish write — this is
-        // the broker-side latency the `groovemap.extraction.publish.confirm.duration`
-        // histogram is meant to show, and the signal that goes flat when RabbitMQ trips a
-        // resource alarm.
-        let confirm_started = std::time::Instant::now();
-        let confirm = Self::await_confirm(publish).await;
-        telemetry::record_publish_confirm(confirm_started.elapsed());
-        let confirm = confirm?;
+        let sent_at = tokio::time::Instant::now();
+        let exchange_name = exchange_name.to_string();
+        Ok(async move {
+            // Time only the confirm wait, not serialization or the basic_publish write — this is
+            // the broker-side latency the `groovemap.extraction.publish.confirm.duration`
+            // histogram is meant to show, and the signal that goes flat when RabbitMQ trips a
+            // resource alarm. In a batch it runs from the send, so it includes the sends after it.
+            let confirm = Self::await_confirm_until(publish, sent_at + PUBLISH_CONFIRM_TIMEOUT).await;
+            telemetry::record_publish_confirm(sent_at.elapsed());
+            let confirm = confirm?;
 
-        let acked = confirm.is_ack();
-        let returned = confirm.take_message().map(|returned| (returned.reply_code, returned.reply_text.to_string()));
+            let acked = confirm.is_ack();
+            let returned = confirm.take_message().map(|returned| (returned.reply_code, returned.reply_text.to_string()));
 
-        let result = check_confirmation(exchange_name, acked, returned);
-        if result.is_ok() {
-            // Only a confirmed, routable message counts as sent.
-            telemetry::record_messages_sent(exchange_name, 1);
+            let result = check_confirmation(&exchange_name, acked, returned);
+            if result.is_ok() {
+                // Only a confirmed, routable message counts as sent.
+                telemetry::record_messages_sent(&exchange_name, 1);
+            }
+            result
+        })
+    }
+
+    /// Publish one payload and wait for its confirm.
+    async fn publish_payload(&self, channel: &Channel, exchange_name: &str, payload: &[u8]) -> Result<()> {
+        self.send_payload(channel, exchange_name, payload).await?.await
+    }
+
+    /// How many bindings have `exchange_name` as their source, read from the management API on
+    /// `management_port` of the broker host with the connection's own credentials. An error says
+    /// why the broker could not be asked, which is not the same as there being no binding.
+    async fn exchange_bindings(&self, exchange_name: &str, management_port: u16) -> std::result::Result<usize, String> {
+        let url = Url::parse(&self.url).map_err(|e| e.to_string())?;
+        let host = url.host_str().ok_or("the AMQP URL has no host")?;
+        let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+        let vhost = match url.path().trim_start_matches('/') {
+            "" => "/".to_string(),
+            path => urlencoding::decode(path).map_err(|e| e.to_string())?.into_owned(),
+        };
+        let endpoint = format!(
+            "http://{host}:{management_port}/api/exchanges/{}/{}/bindings/source",
+            urlencoding::encode(&vhost),
+            urlencoding::encode(exchange_name)
+        );
+        let user = urlencoding::decode(url.username()).map_err(|e| e.to_string())?.into_owned();
+        let password = urlencoding::decode(url.password().unwrap_or("")).map_err(|e| e.to_string())?.into_owned();
+
+        // Short timeouts: a silent port must not hold up a run.
+        let client = reqwest::Client::builder()
+            // Credentials go straight to the broker host, never through a proxy from the environment.
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let response = client
+            .get(&endpoint)
+            .basic_auth(user, Some(password))
+            .send()
+            .await
+            .map_err(|e| format!("{host}:{management_port} is unreachable: {}", e.without_url()))?;
+        match response.status() {
+            status if status.is_success() => {}
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                return Err(format!("{host}:{management_port} refused the login or the user has no `management` tag (HTTP {})", response.status()));
+            }
+            status => return Err(format!("{host}:{management_port} answered HTTP {status}")),
         }
-        result
+        let bindings: Vec<serde_json::Value> = response.json().await.map_err(|e| format!("unreadable answer: {e}"))?;
+        Ok(bindings.len())
     }
 
     async fn get_channel(&self) -> Result<Channel> {
@@ -367,6 +504,27 @@ impl MessagePublisher for MessageQueue {
         Ok(())
     }
 
+    async fn check_bindings(&self, data_type: DataType, management_port: u16) -> Result<()> {
+        let exchange_name = self.exchange_name(data_type);
+        match self.exchange_bindings(&exchange_name, management_port).await {
+            Ok(0) => Err(NoQueueBound { exchange: exchange_name }.into()),
+            Ok(bound) => {
+                debug!("✅ Exchange {} has {} binding(s)", exchange_name, bound);
+                Ok(())
+            }
+            Err(reason) => {
+                // One line per connection, not per exchange and poll: the cause is the same.
+                if !self.binding_check_skipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    warn!(
+                        "⚠️ Skipping the check that a queue is bound to each exchange: the broker's management API could not be read ({}). A queue that is not bound will show only after the download, when the first publish is returned as unroutable. To enable the check, give the broker user the `management` tag and set RABBITMQ_MANAGEMENT_PORT",
+                        reason
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()> {
         let channel = self.get_channel().await?;
         let exchange_name = self.exchange_name(data_type);
@@ -392,7 +550,7 @@ impl MessagePublisher for MessageQueue {
         let span = telemetry::publish_span(&exchange_name);
 
         let (channel, exchange_name) = (&channel, exchange_name.as_str());
-        publish_each(messages, move |payload| async move { self.publish_payload(channel, exchange_name, &payload).await })
+        publish_pipelined(messages, move |payload| async move { self.send_payload(channel, exchange_name, &payload).await })
             .instrument(span)
             .await
     }

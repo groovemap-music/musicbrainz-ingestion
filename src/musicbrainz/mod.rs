@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -58,10 +58,17 @@ pub async fn run_musicbrainz_loop(
     // so an operator-requested SIGTERM does not trigger the 600s failure cooldown + exit(1).
     let outcome = process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), force_reprocess, mq_factory.clone()).await;
     let interrupted = matches!(outcome, Ok(false)) && shutdown.is_cancelled();
+    // A failure before any file was processed (broker unreachable, download failed) has no
+    // per-file error, so without this `/health` says "unhealthy" with an empty `errors` list.
+    // A run that ended with `Ok(false)` already recorded its own errors.
+    let failure = outcome.as_ref().err().map(|e| format!("{e:#}"));
     let outcome = outcome.and_then(|success| initial_run_outcome(success, shutdown.is_cancelled(), "MusicBrainz"));
     if outcome.is_err() {
         // An early `?` leaves the status at Running. main keeps /health up through the failure
         // cooldown, so it must report what actually happened.
+        if let Some(message) = failure {
+            state.write().await.record_error(message);
+        }
         reset_status_after_failed_check(&state).await;
     }
     outcome?;
@@ -149,6 +156,7 @@ pub async fn run_musicbrainz_loop(
             }
             Err(e) => {
                 error!("❌ {} MusicBrainz extraction failed: {:#}", label, e);
+                state.write().await.record_error(format!("{e:#}"));
                 reset_status_after_failed_check(&state).await;
             }
         }
@@ -231,6 +239,94 @@ async fn process_run(
     outcome
 }
 
+/// The exchanges this run is expected to publish to, whose bindings are worth waiting for.
+///
+/// Read from the newest local version's state marker before anything is downloaded: with no
+/// marker, or a forced run, every type; with a version part-way through, the types not completed;
+/// with a version completed, none, because the run will most likely publish nothing and must not
+/// be held up by a consumer that is down. A newer dump version, which publishes every type, is
+/// not known yet; its missing binding is caught by the `mandatory` flag at the first publish.
+async fn types_to_check(config: &ExtractorConfig, force_reprocess: bool) -> Vec<DataType> {
+    let all = DataType::musicbrainz();
+    if force_reprocess {
+        return all;
+    }
+    let newest = std::fs::read_dir(&config.musicbrainz_root).ok().and_then(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|version| StateMarker::musicbrainz_file_path(&config.musicbrainz_root, version).is_file())
+            .max()
+    });
+    let Some(version) = newest else { return all };
+    let Ok(Some(marker)) = StateMarker::load(&StateMarker::musicbrainz_file_path(&config.musicbrainz_root, &version)).await else { return all };
+    if marker.summary.overall_status == PhaseStatus::Completed {
+        return Vec::new();
+    }
+    all.into_iter()
+        .filter(|data_type| {
+            let file_name = format!("{}.jsonl.xz", downloader::entity_keyword(*data_type));
+            marker.processing_phase.progress_by_file.get(&file_name).is_none_or(|f| f.status != PhaseStatus::Completed)
+        })
+        .collect()
+}
+
+/// How often the bindings are read again while a queue is still missing.
+fn binding_poll_interval(wait: Duration) -> Duration {
+    (wait / 10).clamp(Duration::from_millis(10), Duration::from_secs(5))
+}
+
+/// Wait until every exchange of `types` has a bound queue, for at most `wait`.
+///
+/// A missing binding is logged (at most every 30 s) with the exchange and the service that binds
+/// it. Past `wait` the run fails, with the normal retry, before anything is downloaded. A broker
+/// whose bindings cannot be read is not waited on: the publish-time `mandatory` check stays.
+async fn wait_for_bindings(
+    mq: &Arc<dyn MessagePublisher>,
+    types: &[DataType],
+    management_port: u16,
+    wait: Duration,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    use self::downloader::DownloadInterrupted;
+    let started = Instant::now();
+    let mut last_report: Option<Instant> = None;
+    let mut missing: Vec<DataType> = types.to_vec();
+    loop {
+        let mut still = Vec::new();
+        for data_type in &missing {
+            match mq.check_bindings(*data_type, management_port).await {
+                Ok(()) => {}
+                Err(e) if e.is::<crate::message_queue::NoQueueBound>() => still.push(*data_type),
+                Err(e) => return Err(e),
+            }
+        }
+        missing = still;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names = missing.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        if started.elapsed() >= wait {
+            anyhow::bail!(
+                "No queue is bound to the exchange(s) for {names} after waiting {}s: nothing published would reach a consumer. The consumer service (musicbrainz-sql-loader's brainztableinator) declares its queue and binds it when it starts; start it, or load deploy/rabbitmq-definitions.json, then run again",
+                wait.as_secs()
+            );
+        }
+        if last_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            last_report = Some(Instant::now());
+            warn!(
+                "⏳ No queue is bound yet to the exchange(s) for {names}; waiting up to {}s more before the download. The consumer service (musicbrainz-sql-loader's brainztableinator) binds it when it starts",
+                wait.saturating_sub(started.elapsed()).as_secs()
+            );
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return Err(DownloadInterrupted.into()),
+            () = tokio::time::sleep(binding_poll_interval(wait)) => {}
+        }
+    }
+}
+
 /// The body of [`process_musicbrainz_data`] once the broker is reached: declare the exchanges,
 /// download, and process every file. The caller owns `mq` and closes it whatever this returns.
 async fn run_with_connection(
@@ -247,6 +343,17 @@ async fn run_with_connection(
 
     for data_type in DataType::musicbrainz() {
         mq.setup_exchange(data_type).await?;
+    }
+    // A queue binding that is missing is found here, in the first seconds, not after a download
+    // that takes hours. Consumers may bind a little after the producer connects (a first start of
+    // the whole stack), so the check waits for them, for a bounded time, and only then fails.
+    let to_check = types_to_check(config, force_reprocess).await;
+    if let Err(e) = wait_for_bindings(mq, &to_check, config.rabbitmq_management_port, config.binding_wait, shutdown).await {
+        if e.is::<DownloadInterrupted>() {
+            info!("🛑 Shutdown requested while waiting for queue bindings, stopping");
+            return Ok(false);
+        }
+        return Err(e);
     }
 
     // Download latest MusicBrainz dump if needed. The download can take hours, so the
@@ -357,6 +464,8 @@ async fn run_with_connection(
                 {
                     s.extraction_progress.add(*dt, file_state.records_extracted);
                     s.skipped_lines.add(*dt, file_state.skipped_lines);
+                    // The files done before the stop count as completed on `/metrics` too.
+                    s.completed_files.insert(fname.to_string());
                 }
             }
         }

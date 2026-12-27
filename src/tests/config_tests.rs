@@ -109,20 +109,21 @@ fn test_from_env_invalid_periodic_check_days() {
         env::set_var("PERIODIC_CHECK_DAYS", "invalid");
     }
 
-    let config = ExtractorConfig::from_env().unwrap();
-    assert_eq!(config.periodic_check_days, 15); // Should use default
-
+    let result = ExtractorConfig::from_env();
     unsafe {
         env::remove_var("PERIODIC_CHECK_DAYS");
     }
+    // A typo stops startup; it is not read as the default.
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("PERIODIC_CHECK_DAYS") && err.contains("\"invalid\""), "{err}");
 }
 
 #[test]
 fn test_from_env_invalid_batch_size() {
     // Test parse logic directly since env vars have race conditions
     let invalid_str = "not_a_number";
-    let result = invalid_str.parse::<usize>().unwrap_or(100);
-    assert_eq!(result, 100); // Should use default
+    let err = parse_setting::<usize>("BATCH_SIZE", Some(invalid_str), 100).unwrap_err();
+    assert!(format!("{err:#}").contains("BATCH_SIZE"));
 }
 
 #[test]
@@ -244,22 +245,21 @@ fn test_from_env_max_skipped_lines_defaults_to_zero() {
 
 #[test]
 #[serial]
-fn test_from_env_max_skipped_lines_reads_the_limit_and_falls_back_to_strict() {
+fn test_from_env_max_skipped_lines_reads_the_limit_and_rejects_a_typo() {
     unsafe {
         env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "25");
     }
     assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 25);
 
-    // An unparsable value falls back to the default, which is also the strictest limit, so a
-    // typo can only fail files, never tolerate lost records.
+    // An unparsable value stops startup: it decides how many lost records a file may have.
     unsafe {
         env::set_var("MUSICBRAINZ_MAX_SKIPPED_LINES", "-1");
     }
-    assert_eq!(ExtractorConfig::from_env().unwrap().max_skipped_lines, 0);
-
+    let result = ExtractorConfig::from_env();
     unsafe {
         env::remove_var("MUSICBRAINZ_MAX_SKIPPED_LINES");
     }
+    assert!(format!("{:#}", result.unwrap_err()).contains("MUSICBRAINZ_MAX_SKIPPED_LINES"));
 }
 
 #[test]
@@ -286,13 +286,21 @@ fn test_from_env_record_floor_reads_the_limit_and_the_accepted_version() {
     assert_eq!(config.max_record_drop_percent, 25);
     assert_eq!(config.accept_record_counts_for.as_deref(), Some("20260101-000001"));
 
-    // Past 100 is capped; an unparsable value falls back to the default, never to "no limit";
+    // Past 100 is capped; an unparsable value stops startup, never reads as "no limit";
     // an empty override names no version.
-    for (value, expected) in [("250", 100), ("-1", 10), ("ten", 10)] {
+    unsafe {
+        env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", "250");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_record_drop_percent, 100);
+    for value in ["-1", "ten"] {
         unsafe {
             env::set_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", value);
         }
-        assert_eq!(ExtractorConfig::from_env().unwrap().max_record_drop_percent, expected, "{value}");
+        let err = ExtractorConfig::from_env().expect_err(value);
+        assert!(format!("{err:#}").contains("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT"), "{value}");
+    }
+    unsafe {
+        env::remove_var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT");
     }
     unsafe {
         env::set_var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS", "  ");
@@ -403,14 +411,52 @@ fn test_keep_versions_invalid_value_stops_startup_and_deletes_nothing() {
 
 #[test]
 fn test_progress_log_interval_resolution() {
-    assert_eq!(resolve_progress_log_interval(None), 100_000);
-    assert_eq!(resolve_progress_log_interval(Some("")), 100_000);
-    assert_eq!(resolve_progress_log_interval(Some("250")), 250);
-    assert_eq!(resolve_progress_log_interval(Some(" 7 ")), 7);
-    // 0, negatives and junk are not valid intervals: default, not 1 and not a silent change.
-    assert_eq!(resolve_progress_log_interval(Some("0")), 100_000);
-    assert_eq!(resolve_progress_log_interval(Some("-5")), 100_000);
-    assert_eq!(resolve_progress_log_interval(Some("often")), 100_000);
+    assert_eq!(resolve_progress_log_interval(None).unwrap(), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("")).unwrap(), 100_000);
+    assert_eq!(resolve_progress_log_interval(Some("250")).unwrap(), 250);
+    assert_eq!(resolve_progress_log_interval(Some(" 7 ")).unwrap(), 7);
+    // 0, negatives and junk are not valid intervals: startup stops, naming the setting.
+    for bad in ["0", "-5", "often"] {
+        let err = resolve_progress_log_interval(Some(bad)).unwrap_err();
+        assert!(format!("{err:#}").contains("PROGRESS_LOG_INTERVAL"), "{err:#}");
+    }
+}
+
+#[test]
+fn test_parse_setting_names_the_setting_and_the_value() {
+    assert_eq!(parse_setting::<u64>("X", None, 7).unwrap(), 7);
+    assert_eq!(parse_setting::<u64>("X", Some("  "), 7).unwrap(), 7);
+    assert_eq!(parse_setting::<u64>("X", Some(" 12 "), 7).unwrap(), 12);
+    let err = format!("{:#}", parse_setting::<u64>("BATCH_SIZE", Some("1k"), 7).unwrap_err());
+    assert!(err.contains("BATCH_SIZE") && err.contains("\"1k\""), "{err}");
+}
+
+/// Every numeric and address setting stops startup on a value that cannot be parsed, naming the
+/// setting and showing the value, instead of using the default.
+#[test]
+#[serial]
+fn test_from_env_rejects_every_unparsable_setting() {
+    let cases = [
+        ("PERIODIC_CHECK_DAYS", "1.5"),
+        ("BATCH_SIZE", "1k"),
+        ("QUEUE_SIZE", "many"),
+        ("STATE_SAVE_INTERVAL", "-1"),
+        ("MUSICBRAINZ_MAX_SKIPPED_LINES", "five"),
+        ("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", "10%"),
+        ("HEALTH_PORT", "80000"),
+        ("HEALTH_BIND", "all"),
+    ];
+    for (name, value) in cases {
+        unsafe {
+            env::set_var(name, value);
+        }
+        let result = ExtractorConfig::from_env();
+        unsafe {
+            env::remove_var(name);
+        }
+        let err = format!("{:#}", result.expect_err(name));
+        assert!(err.contains(name) && err.contains(&format!("{value:?}")), "{name}: {err}");
+    }
 }
 
 #[test]

@@ -1203,3 +1203,12 @@ async fn test_the_outage_clock_is_shared_by_every_publish_of_a_run() {
     .await;
     assert!(third.load(std::sync::atomic::Ordering::SeqCst) > 1, "a new outage gets the whole limit again");
 }
+
+#[test]
+fn test_recorded_errors_carry_no_url_credentials() {
+    let mut state = ExtractorState::default();
+    state.record_error("download of https://user:s3cret@dumps.example/json-dumps/ failed: refused (see http://plain.example/x)".to_string());
+    let message = &state.recent_errors[0];
+    assert!(!message.contains("s3cret") && !message.contains("user:"), "{message}");
+    assert!(message.contains("https://dumps.example/json-dumps/") && message.contains("http://plain.example/x"), "{message}");
+}
