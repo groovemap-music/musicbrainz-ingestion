@@ -59,3 +59,7 @@ jobs:
         run: docker build --build-arg "BUILD_VERSION=$(python3 -I -B scripts/check_image_build.py --cargo-version)" --tag musicbrainz-ingestion:local .
       - name: Run both Quick starts against a local fixture dump
         run: python3 -I -B scripts/quickstart_smoke.py --image musicbrainz-ingestion:local
+      # Stops the producer, restarts its broker mid-file and keeps it down past the outage limit,
+      # against a real RabbitMQ, with the image built above. Same fixture dump, no live service.
+      - name: Stop the producer and restart its broker mid-file
+        run: python3 -I -B scripts/broker_outage_smoke.py --image musicbrainz-ingestion:local

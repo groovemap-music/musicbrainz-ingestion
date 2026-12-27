@@ -115,6 +115,9 @@ class Broker:
         docker(
             "run", "--detach", "--name", self.name, "--hostname", self.name, *network,
             "-e", f"RABBITMQ_DEFAULT_USER={self.auth[0]}", "-e", f"RABBITMQ_DEFAULT_PASS={self.auth[1]}",
+            # The queue depth the scenarios wait on is sampled by the management API; every 5 s by default,
+            # which is longer than the producer now needs to publish a small file.
+            "-e", "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-rabbit collect_statistics_interval 200",
             "-p", f"127.0.0.1:{self.amqp_port}:5672", "-p", f"127.0.0.1:{self.http_port}:15672",
             self.image,
         )  # fmt: skip
@@ -203,6 +206,8 @@ class Producer:
         }
         if self.binary:
             env |= {"RABBITMQ_HOST": "127.0.0.1", "RABBITMQ_PORT": str(self.broker.amqp_port), "HEALTH_PORT": str(self.health_port)}
+            # The producer reads the bindings from the management API, which is published on its own port here.
+            env["RABBITMQ_MANAGEMENT_PORT"] = str(self.broker.http_port)
             env |= {"MUSICBRAINZ_ROOT": str(self.scratch / "data"), "PATH": os.environ.get("PATH", "")}
         else:
             env |= {"RABBITMQ_HOST": self.broker.name, "RABBITMQ_PORT": "5672"}
@@ -426,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     target.add_argument("--binary", help="the producer binary to run on this machine")
     target.add_argument("--image", help="the producer image to run in a container")
     parser.add_argument("--broker-image", help="broker image (default: the one compose.yaml pins)")
-    parser.add_argument("--artists", type=int, default=30_000, help="artist records in the fixture dump (default: 30000)")
+    parser.add_argument("--artists", type=int, default=300_000, help="artist records in the fixture dump (default: 300000; the producer publishes about 25,000 a second, so fewer end before a scenario acts)")
     parser.add_argument("--outage-limit", type=int, default=5, help="RABBITMQ_OUTAGE_LIMIT_SECS for the outage scenario (default: 5)")
     parser.add_argument("--timeout", type=int, default=600, help="seconds to wait for each run to finish (default: 600)")
     parser.add_argument("--log-dir", type=Path, help="keep each producer run's log here")

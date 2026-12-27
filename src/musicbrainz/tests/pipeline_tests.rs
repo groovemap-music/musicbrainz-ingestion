@@ -1776,7 +1776,7 @@ impl LogCapture {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.clone())
             .finish();
-        (capture, tracing::subscriber::set_default(subscriber))
+        (capture, crate::test_logging::set_default(subscriber))
     }
 
     fn text(&self) -> String {

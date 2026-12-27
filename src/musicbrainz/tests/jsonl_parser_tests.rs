@@ -1473,7 +1473,7 @@ fn test_parse_progress_is_logged_at_the_given_interval() {
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
         let (sender, _receiver) = mpsc::channel(10);
-        let summary = tracing::subscriber::with_default(subscriber, || {
+        let summary = crate::test_logging::with_default(subscriber, || {
             parse_mb_jsonl_file(temp_file.path(), DataType::Labels, sender, None, TEST_DUMP_VERSION, interval).unwrap()
         });
         assert_eq!(summary.records, 5);
