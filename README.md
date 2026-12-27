@@ -115,7 +115,7 @@ default and a one-line meaning; a test fails when the source reads one that `--h
 | `MUSICBRAINZ_DUMP_URL` | MetaBrainz JSON dump index | Source of dumps. |
 | `MUSICBRAINZ_EXCHANGE_PREFIX` | `groovemap-musicbrainz` | Prefix of the RabbitMQ exchange names. |
 | `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. |
-| `MUSICBRAINZ_KEEP_VERSIONS` | `1` | Dump versions kept on disk once a version is fully processed (at least 1; the version just processed counts). Older version directories are deleted; see [Disk budget](docs/extraction.md#disk-budget). |
+| `MUSICBRAINZ_KEEP_VERSIONS` | `1` | Dump versions kept on disk once a version is fully processed. A whole number of 1 or more (the version just processed counts); blank or unset means 1, and any other value stops startup with an error naming the setting and the value, before anything is downloaded or deleted. Older version directories are deleted; see [Disk budget](docs/extraction.md#disk-budget). |
 | `FORCE_REPROCESS` | `false` | Reprocess the selected version (same as `--force-reprocess`). |
 | `HEALTH_PORT` | `8000` | Port of the HTTP control server. |
 | `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |

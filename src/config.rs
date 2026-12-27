@@ -55,7 +55,11 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     ),
     setting("MUSICBRAINZ_EXCHANGE_PREFIX", "groovemap-musicbrainz", "Prefix of the RabbitMQ exchange names."),
     setting("PERIODIC_CHECK_DAYS", "15", "Days between checks for a new dump (at least 1)."),
-    setting("MUSICBRAINZ_KEEP_VERSIONS", "1", "Dump versions kept on disk once one is processed (at least 1)."),
+    setting(
+        "MUSICBRAINZ_KEEP_VERSIONS",
+        "1",
+        "Dump versions kept on disk once one is processed. A whole number of 1 or more; any other value stops startup.",
+    ),
     setting("FORCE_REPROCESS", "false", "Reprocess the selected version; same as --force-reprocess."),
     setting("HEALTH_PORT", "8000", "Port of the HTTP control server."),
     setting("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
@@ -226,6 +230,20 @@ pub fn with_single_trailing_slash(raw: &str) -> String {
     format!("{}/", raw.trim().trim_end_matches('/'))
 }
 
+/// Parse `MUSICBRAINZ_KEEP_VERSIONS`. Unset or blank gives the default of 1. Anything else must be
+/// a whole number of 1 or more: a typo such as `3x` or `0` is an error, not a silent fallback,
+/// because the setting decides what gets deleted. Startup stops before any dump is touched.
+fn parse_keep_versions(raw: Option<&str>) -> Result<usize> {
+    let Some(value) = raw else { return Ok(DEFAULT_KEEP_VERSIONS) };
+    if value.trim().is_empty() {
+        return Ok(DEFAULT_KEEP_VERSIONS);
+    }
+    match value.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => anyhow::bail!("MUSICBRAINZ_KEEP_VERSIONS must be a whole number of 1 or more, got {:?}", value),
+    }
+}
+
 fn build_amqp_url(user: &str, password: &str, host: &str, port: &str) -> String {
     let encoded_user = urlencoding::encode(user);
     let encoded_password = urlencoding::encode(password);
@@ -286,13 +304,7 @@ impl ExtractorConfig {
             .min(100);
         let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
-        // An unparsable or zero value falls back to the default: the version just processed is
-        // always kept, so 0 would mean nothing sensible.
-        let keep_versions = std::env::var("MUSICBRAINZ_KEEP_VERSIONS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or(DEFAULT_KEEP_VERSIONS);
+        let keep_versions = parse_keep_versions(std::env::var("MUSICBRAINZ_KEEP_VERSIONS").ok().as_deref())?;
 
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         // An unparsable address falls back to loopback, the safe choice, not to every interface.

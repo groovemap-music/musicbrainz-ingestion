@@ -60,10 +60,12 @@ set at startup, the service logs one warning and ignores it.
 Each version is downloaded into its own directory under `MUSICBRAINZ_ROOT`, as four
 `.jsonl.xz` files (artist, label, release-group, release) plus the state marker. Once a version
 is fully processed and announced, the service deletes the older version directories and keeps
-the `MUSICBRAINZ_KEEP_VERSIONS` newest (default 1, minimum 1; the version just processed
-counts). Only directories named like a dump version (`YYYYMMDD-HHMMSS`) are touched. A failed
-or interrupted run deletes nothing, so the previous version stays as the fallback until the
-new one has finished.
+the `MUSICBRAINZ_KEEP_VERSIONS` newest (default 1; the version just processed counts). The
+setting must be a whole number of 1 or more. Unset or blank means 1; `0`, a negative number, or
+any other text (`3x`, `three`) stops startup with an error that names the setting and the value,
+before any dump is downloaded or deleted, so a typo never silently deletes dumps. Only directories named like a dump version
+(`YYYYMMDD-HHMMSS`) are touched. A failed or interrupted run deletes nothing, so the previous
+version stays as the fallback until the new one has finished.
 
 Size the volume for `MUSICBRAINZ_KEEP_VERSIONS + 1` dumps: the kept versions plus the new one
 while it downloads, before the older one is deleted. With the default that is two dumps. The
