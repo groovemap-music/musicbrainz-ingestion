@@ -104,3 +104,22 @@ async fn test_unreadable_completed_counts_are_an_error_not_absent() {
     let err = CompletedCounts::load(root.path()).await.unwrap_err();
     assert!(format!("{err:#}").contains("fix or delete the file"), "{err:#}");
 }
+
+/// The limits a refusal is remembered against name every input of the verdict for that type.
+#[test]
+fn test_limits_name_every_input_of_the_verdict() {
+    let limits = floor(150, Some(VERSION), Some(baseline(100))).limits(DataType::Artists, 3);
+    assert_eq!(
+        limits,
+        FileLimits {
+            max_skipped_lines: 3,
+            max_record_drop_percent: 100,
+            baseline_version: Some("20260101-000001".to_string()),
+            baseline_count: Some(100),
+            record_counts_accepted: true,
+        }
+    );
+    let labels = floor(10, Some("another-version"), Some(baseline(100))).limits(DataType::Labels, 0);
+    assert_eq!((labels.baseline_count, labels.record_counts_accepted), (None, false), "the baseline has no labels count");
+    assert_eq!(floor(10, None, None).limits(DataType::Artists, 0).baseline_version, None);
+}

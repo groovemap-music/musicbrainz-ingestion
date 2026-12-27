@@ -841,3 +841,87 @@ fn test_phase_errors_are_bounded_to_the_most_recent() {
         assert_eq!(errors.last(), Some(&format!("{what} {}", MAX_PHASE_ERRORS + 4)));
     }
 }
+
+/// The limits a refusal in these tests was judged by.
+fn limits(max_skipped_lines: u64) -> FileLimits {
+    FileLimits {
+        max_skipped_lines,
+        max_record_drop_percent: 10,
+        baseline_version: Some("20251201-000001".to_string()),
+        baseline_count: Some(10),
+        record_counts_accepted: false,
+    }
+}
+
+/// A marker that has downloaded `artist.jsonl.xz` with checksum `checksum` and refused it.
+fn refused_marker(checksum: &str) -> StateMarker {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.file_downloaded("artist.jsonl.xz", 100);
+    marker.file_bytes_verified("artist.jsonl.xz", checksum);
+    marker.start_file_processing("artist.jsonl.xz");
+    marker.remember_refusal("artist.jsonl.xz", limits(0), "artist.jsonl.xz: refused".to_string(), 5, 1, &[3]);
+    marker
+}
+
+/// F7: a refusal stands while the file's bytes and the limits are what it was judged on, and
+/// survives the marker being saved and loaded.
+#[tokio::test]
+async fn test_a_refusal_stands_for_the_same_bytes_and_limits() {
+    let mut marker = refused_marker("aaaa");
+    let refusal = marker.standing_refusal("artist.jsonl.xz", &limits(0)).expect("the refusal stands").clone();
+    assert_eq!(refusal.source_checksum, "aaaa");
+    assert_eq!((refusal.records, refusal.skipped_lines, refusal.first_skipped_lines.clone()), (5, 1, vec![3]));
+    assert_eq!(refusal.reason, "artist.jsonl.xz: refused");
+
+    // A new attempt at the file does not erase it.
+    marker.start_file_processing("artist.jsonl.xz");
+    assert!(marker.standing_refusal("artist.jsonl.xz", &limits(0)).is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("marker.json");
+    marker.save(&path).await.unwrap();
+    let loaded = StateMarker::load(&path).await.unwrap().unwrap();
+    assert_eq!(loaded.standing_refusal("artist.jsonl.xz", &limits(0)), Some(&refusal));
+}
+
+#[test]
+fn test_a_refusal_lapses_when_a_limit_or_the_bytes_change() {
+    let mut marker = refused_marker("aaaa");
+    assert!(marker.standing_refusal("artist.jsonl.xz", &limits(1)).is_none(), "another skip limit");
+    let mut accepted = limits(0);
+    accepted.record_counts_accepted = true;
+    assert!(marker.standing_refusal("artist.jsonl.xz", &accepted).is_none(), "the counts are accepted now");
+    let mut new_baseline = limits(0);
+    new_baseline.baseline_count = Some(6);
+    assert!(marker.standing_refusal("artist.jsonl.xz", &new_baseline).is_none(), "another baseline");
+    assert!(marker.standing_refusal("label.jsonl.xz", &limits(0)).is_none(), "another file");
+
+    marker.file_bytes_verified("artist.jsonl.xz", "bbbb");
+    assert!(marker.standing_refusal("artist.jsonl.xz", &limits(0)).is_none(), "other bytes");
+}
+
+#[test]
+fn test_completing_a_file_or_restarting_the_version_forgets_its_refusal() {
+    let mut marker = refused_marker("aaaa");
+    assert!(marker.restarted().processing_phase.refusals.is_empty(), "a forced run judges every file again");
+
+    marker.complete_file_processing("artist.jsonl.xz", 5);
+    assert!(marker.processing_phase.refusals.is_empty());
+}
+
+/// No refusal is remembered for bytes with no recorded checksum: it could not be tied to them.
+#[test]
+fn test_no_refusal_is_remembered_without_a_checksum() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.remember_refusal("artist.jsonl.xz", limits(0), "refused".to_string(), 5, 0, &[]);
+    assert!(marker.processing_phase.refusals.is_empty());
+}
+
+/// A marker written before refusals were remembered still loads, with none.
+#[test]
+fn test_a_marker_without_refusals_still_loads() {
+    let mut json = serde_json::to_value(StateMarker::new("20260101".to_string())).unwrap();
+    json["processing_phase"].as_object_mut().unwrap().remove("refusals");
+    let marker: StateMarker = serde_json::from_value(json).unwrap();
+    assert!(marker.processing_phase.refusals.is_empty());
+}

@@ -231,7 +231,7 @@ async fn run_with_connection(
     forced_marker_saved: &mut bool,
 ) -> Result<bool> {
     use self::downloader::{DownloadInterrupted, MbDownloader, discover_mb_dump_files};
-    use self::jsonl_parser::{ParseSummary, build_mbid_discogs_map_from_file, parse_mb_jsonl_file};
+    use self::jsonl_parser::ParseSummary;
 
     for data_type in DataType::musicbrainz() {
         mq.setup_exchange(data_type).await?;
@@ -356,18 +356,18 @@ async fn run_with_connection(
     // the resumed now() would make brainztableinator's stale-row purge wipe those rows.
     let processing_started_at = state_marker.processing_phase.started_at.unwrap_or(extraction_started_at);
 
-    // Before anything is read, check every file this run will read against the checksum
-    // recorded when it was downloaded, and download again any file that no longer matches. The
-    // artist file is always read, by the first pass below, even when artists are complete. A
-    // file this run just downloaded was hashed as it was written, so it is not read twice.
+    // Before anything is read, check every file this run will read, every file not completed,
+    // against the checksum recorded when it was downloaded, and download again any file that no
+    // longer matches. A file refused earlier is among them: its checksum is what tells whether
+    // the refusal still stands. A file this run just downloaded was hashed as it was written, so
+    // it is not read twice.
     let repair = Repair { downloader: &downloader, version: &version, versioned_root: &versioned_root, marker_path: &marker_path, shutdown };
     let just_fetched: Vec<&str> = download_result.fetched().iter().map(|f| f.file_name.as_str()).collect();
     let to_read: Vec<(DataType, PathBuf)> = dump_files
         .iter()
-        .filter(|(dt, path)| {
+        .filter(|(_, path)| {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
-            let will_read = **dt == DataType::Artists
-                || state_marker.processing_phase.progress_by_file.get(file_name).is_none_or(|f| f.status != PhaseStatus::Completed);
+            let will_read = state_marker.processing_phase.progress_by_file.get(file_name).is_none_or(|f| f.status != PhaseStatus::Completed);
             will_read && !just_fetched.contains(&file_name)
         })
         .map(|(dt, path)| (*dt, path.clone()))
@@ -393,32 +393,54 @@ async fn run_with_connection(
         }
     }
 
-    // First pass: build MBID→Discogs ID map for artist relationship target resolution. A file
-    // that cannot be read (its xz stream is cut short or corrupt) is downloaded again, once.
-    let artist_discogs_map = if let Some(artist_path) = dump_files.get(&DataType::Artists).cloned() {
-        info!("🔍 First pass: building MBID→Discogs ID map for artists...");
-        let first_try = {
-            let path = artist_path.clone();
-            tokio::task::spawn_blocking(move || build_mbid_discogs_map_from_file(&path, "artist")).await?
-        };
-        match first_try {
-            Ok(map) => map,
-            Err(read_error) => {
-                let damaged = [DamagedFile { data_type: DataType::Artists, path: artist_path, reason: format!("{read_error:#}") }];
-                match repair.replace(&damaged, &mut state_marker, dump_files.len()).await {
-                    Ok(files) => dump_files = files,
-                    Err(e) if e.is::<DownloadInterrupted>() => {
-                        info!("🛑 Shutdown requested while downloading a damaged MusicBrainz dump file again, stopping");
-                        return Ok(false);
-                    }
-                    Err(e) => return Err(e),
+    // First pass over the artist file: check it before anything of it is published (see the
+    // per-file check below) and, in the same read, build the MBID→Discogs ID map that enriches
+    // artist relationship targets. Skipped when artists are not published this run: completed
+    // already, or refused on these bytes under these limits. A file that cannot be read (its xz
+    // stream is cut short or corrupt) is downloaded again, once.
+    let artist_file = dump_files.get(&DataType::Artists).cloned();
+    let publish_artists = artist_file.as_ref().is_some_and(|path| {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+        let completed = state_marker.processing_phase.progress_by_file.get(file_name).is_some_and(|f| f.status == PhaseStatus::Completed);
+        let refused = state_marker.standing_refusal(file_name, &floor.limits(DataType::Artists, config.max_skipped_lines)).is_some();
+        !completed && !refused
+    });
+    let mut artist_check: Option<ParseSummary> = None;
+    let artist_discogs_map = match artist_file.filter(|_| publish_artists) {
+        Some(artist_path) => {
+            info!("🔍 First pass: checking the artist file and building the MBID→Discogs ID map...");
+            let first_try = survey_on_blocking_thread(artist_path.clone(), DataType::Artists, true, shutdown).await?;
+            let survey = match first_try {
+                Ok(survey) => survey,
+                Err(e) if e.is::<DownloadInterrupted>() => {
+                    info!("🛑 Shutdown requested while checking the MusicBrainz artist file, stopping");
+                    return Ok(false);
                 }
-                let path = dump_files.get(&DataType::Artists).cloned().context("the artist dump file is missing after downloading it again")?;
-                tokio::task::spawn_blocking(move || build_mbid_discogs_map_from_file(&path, "artist")).await??
-            }
+                Err(read_error) => {
+                    let damaged = [DamagedFile { data_type: DataType::Artists, path: artist_path, reason: format!("{read_error:#}") }];
+                    match repair.replace(&damaged, &mut state_marker, dump_files.len()).await {
+                        Ok(files) => dump_files = files,
+                        Err(e) if e.is::<DownloadInterrupted>() => {
+                            info!("🛑 Shutdown requested while downloading a damaged MusicBrainz dump file again, stopping");
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    let path = dump_files.get(&DataType::Artists).cloned().context("the artist dump file is missing after downloading it again")?;
+                    match survey_on_blocking_thread(path, DataType::Artists, true, shutdown).await? {
+                        Ok(survey) => survey,
+                        Err(e) if e.is::<DownloadInterrupted>() => {
+                            info!("🛑 Shutdown requested while checking the MusicBrainz artist file, stopping");
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            artist_check = Some(survey.summary);
+            survey.discogs_map
         }
-    } else {
-        HashMap::new()
+        None => HashMap::new(),
     };
 
     let state_marker = Arc::new(tokio::sync::Mutex::new(state_marker));
@@ -461,6 +483,39 @@ async fn run_with_connection(
             }
         }
 
+        // A file refused before on these bytes, under these limits, would be refused again: say
+        // so, and leave it unread and unpublished. Reading it again costs a full pass over a
+        // multi-GB file and changes nothing until the dump or a limit does.
+        let limits = floor.limits(*data_type, config.max_skipped_lines);
+        {
+            let mut sm = state_marker.lock().await;
+            if let Some(refusal) = sm.standing_refusal(file_name, &limits).cloned() {
+                let message = format!(
+                    "{file_name}: not read or published again; it was refused at {} on the same bytes (sha256 {}) under the same limits: {}. \
+                     It is judged again when the dump file changes, or MUSICBRAINZ_MAX_SKIPPED_LINES, MUSICBRAINZ_MAX_RECORD_DROP_PERCENT, \
+                     MUSICBRAINZ_ACCEPT_RECORD_COUNTS or the last completed version's count does",
+                    refusal.refused_at.to_rfc3339(),
+                    refusal.source_checksum,
+                    refusal.reason
+                );
+                error!("❌ Not publishing MusicBrainz {} — {}", data_type, message);
+                sm.record_processing_error(message.clone());
+                sm.fail_file_processing(file_name);
+                sm.save(&marker_path).await?;
+                drop(sm);
+                {
+                    let mut s = state.write().await;
+                    s.record_error(message);
+                    s.skipped_lines.add(*data_type, refusal.skipped_lines);
+                }
+                telemetry::record_file_outcome(telemetry::FileOutcome::Failed);
+                record_counts.insert(data_type.to_string(), refusal.records);
+                skipped_line_counts.insert(data_type.to_string(), refusal.skipped_lines);
+                success = false;
+                continue;
+            }
+        }
+
         info!("🚀 Starting MusicBrainz extraction of {} from {:?}", data_type, file_path);
         {
             let mut sm = state_marker.lock().await;
@@ -481,121 +536,87 @@ async fn run_with_connection(
         // pipeline has drained so its duration is the file's, not the spawn's.
         let extract_span = telemetry::extract_span(data_type.as_str());
 
-        // Create channel for parser -> batcher -> publisher pipeline
-        let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
-        let (batch_sender, batch_receiver) = mpsc::channel::<Vec<DataMessage>>(100);
-
-        // Spawn parser on blocking thread — pass MBID→Discogs map for artist relationship enrichment
-        let parser_path = file_path.clone();
-        let parser_dt = *data_type;
-        let parser_map = if parser_dt == DataType::Artists {
-            Some(artist_discogs_map.clone())
+        // Check the whole file BEFORE publishing any of it: count its records and the lines that
+        // cannot be published, and hold them to MUSICBRAINZ_MAX_SKIPPED_LINES and the record
+        // floor. A file that fails them sends none of its records, so consumers never receive
+        // part of a file that will not be announced. The artist file was checked by the first
+        // pass, unless it has been downloaded again since.
+        let cached_check = if *data_type == DataType::Artists && !replaced {
+            artist_check.take()
         } else {
             None
         };
-        // Built here, while the root span is in scope, so it becomes its child; then entered
-        // INSIDE the closure, which is where the parse actually runs — `spawn_blocking` does
-        // not carry the current span across the thread boundary any more than `spawn` does.
-        let parse_span = extract_span.in_scope(telemetry::parse_span);
-        let parser_version = version.clone();
-        let progress_interval = config.progress_log_interval as u64;
-        let parser_handle = tokio::task::spawn_blocking(move || {
-            let _entered = parse_span.enter();
-            parse_mb_jsonl_file(&parser_path, parser_dt, parse_sender, parser_map.as_ref(), &parser_version, progress_interval)
-        });
-
-        // Spawn batcher — share the same state_marker Arc across all iterations
-        let batcher_config = BatcherConfig {
-            batch_size: config.batch_size,
-            data_type: *data_type,
-            state: state.clone(),
-            state_marker: state_marker.clone(),
-            marker_path: marker_path.clone(),
-            file_name: file_name.to_string(),
-            state_save_interval: config.state_save_interval,
+        let checked = match cached_check {
+            Some(summary) => Ok(summary),
+            None => survey_on_blocking_thread(file_path.clone(), *data_type, false, shutdown).await?.map(|survey| survey.summary),
         };
-        let batcher_handle = tokio::spawn(async move { message_batcher(parse_receiver, batch_sender, batcher_config).await });
 
-        // Spawn publisher
-        let pub_mq = mq.clone();
-        let publisher_config = PublisherConfig {
-            data_type: *data_type,
-            state: state.clone(),
-            state_marker: state_marker.clone(),
-            marker_path: marker_path.clone(),
-            file_name: file_name.to_string(),
-            state_save_interval: config.state_save_interval,
-        };
-        // The publisher task runs under the root span so each batch's PRODUCER span is a
-        // child of this file's `extract`, not a detached root.
-        let publish_parent = extract_span.clone();
-        let publisher_handle =
-            tokio::spawn(async move { message_publisher(batch_receiver, pub_mq, publisher_config).await }.instrument(publish_parent));
-
-        // Wait for all stages — use per-file success flag to avoid cross-file bleed
-        let mut file_success = true;
-
-        // The parser fails only when it cannot read the file: it is missing, or its xz stream
-        // is cut short or corrupt. Lines it cannot parse are skipped and counted, not errors.
-        let mut read_error = None;
-        let parse_summary = match parser_handle.await {
-            Ok(Ok(summary)) => summary,
-            Ok(Err(e)) => {
-                error!("❌ MusicBrainz parser failed for {}: {:#}", data_type, e);
+        let (parse_summary, mut file_success, read_error) = match checked {
+            Err(e) if e.is::<DownloadInterrupted>() => {
+                warn!("🛑 Shutdown requested while checking MusicBrainz {}, stopping before publishing it", data_type);
+                state.write().await.active_connections.remove(data_type);
+                state_marker.lock().await.save(&marker_path).await?;
+                success = false;
+                break;
+            }
+            // The file cannot be read: it is missing, or its xz stream is cut short or corrupt.
+            Err(e) => {
+                error!("❌ Checking the MusicBrainz {} file failed: {:#}", data_type, e);
                 telemetry::record_error(telemetry::Stage::Parse);
                 record_file_error(state, &state_marker, format!("{file_name}: reading the file failed: {e:#}")).await;
-                file_success = false;
-                read_error = Some(format!("{e:#}"));
-                ParseSummary::default()
+                (ParseSummary::default(), false, Some(format!("{e:#}")))
             }
-            Err(e) => {
-                error!("❌ MusicBrainz parser task panicked for {}: {:#}", data_type, e);
-                telemetry::record_error(telemetry::Stage::Parse);
-                record_file_error(state, &state_marker, format!("{file_name}: the parser task panicked: {e:#}")).await;
-                file_success = false;
-                ParseSummary::default()
-            }
+            Ok(checked) => match judge_file(file_name, *data_type, &checked, config.max_skipped_lines, &floor) {
+                CountVerdict::Refused(reason) => {
+                    error!("❌ Failing MusicBrainz {} extraction, none of it published — {}", data_type, reason);
+                    record_file_error(state, &state_marker, reason.clone()).await;
+                    state_marker.lock().await.remember_refusal(
+                        file_name,
+                        limits,
+                        reason,
+                        checked.records,
+                        checked.skipped_lines,
+                        &checked.first_skipped_lines,
+                    );
+                    (checked, false, None)
+                }
+                verdict => {
+                    if let CountVerdict::Accepted(reason) = verdict {
+                        warn!("⚠️ Announcing MusicBrainz {} below the record floor — {}", data_type, reason);
+                    }
+                    let job = FileJob {
+                        config,
+                        state,
+                        state_marker: &state_marker,
+                        marker_path: &marker_path,
+                        file_name,
+                        file_path,
+                        data_type: *data_type,
+                        version: &version,
+                        discogs_map: (*data_type == DataType::Artists).then(|| artist_discogs_map.clone()),
+                        mq,
+                        extract_span: &extract_span,
+                    };
+                    let (published, file_success, read_error) = publish_file(job).await;
+                    // Both passes read the same verified bytes and decide each line with the same
+                    // check, so they count the same. A difference means the file changed under
+                    // the run: refuse it rather than announce counts nobody checked.
+                    if file_success && published != checked {
+                        let reason = format!(
+                            "{file_name}: read {} record(s) and {} skipped line(s) while publishing, but {} and {} when checked; the file changed while it was read",
+                            published.records, published.skipped_lines, checked.records, checked.skipped_lines
+                        );
+                        error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
+                        record_file_error(state, &state_marker, reason).await;
+                        (published, false, read_error)
+                    } else {
+                        (published, file_success, read_error)
+                    }
+                }
+            },
         };
         let total_count = parse_summary.records;
         let skipped_lines = parse_summary.skipped_lines;
-
-        let batcher_error = match batcher_handle.await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => {
-                error!("❌ MusicBrainz batcher failed for {}: {:#}", data_type, e);
-                Some(format!("{file_name}: batching failed: {e:#}"))
-            }
-            Err(e) => {
-                error!("❌ MusicBrainz batcher task panicked for {}: {:#}", data_type, e);
-                Some(format!("{file_name}: the batcher task panicked: {e:#}"))
-            }
-        };
-
-        let publisher_failed = match publisher_handle.await {
-            Ok(Ok(())) => false,
-            Ok(Err(e)) => {
-                // Already counted and recorded by the publisher, with what the broker confirmed.
-                error!("❌ MusicBrainz publisher failed for {}: {:#}", data_type, e);
-                true
-            }
-            Err(e) => {
-                error!("❌ MusicBrainz publisher task panicked for {}: {:#}", data_type, e);
-                telemetry::record_error(telemetry::Stage::Publish);
-                record_file_error(state, &state_marker, format!("{file_name}: the publisher task panicked: {e:#}")).await;
-                true
-            }
-        };
-        // A batcher fails on its own only when it cannot hand a batch on; once the publisher
-        // has failed that is the publisher's error, already counted, not a second one.
-        if let Some(message) = batcher_error {
-            if !publisher_failed {
-                record_file_error(state, &state_marker, message).await;
-            }
-            file_success = false;
-        }
-        if publisher_failed {
-            file_success = false;
-        }
 
         // What the broker confirmed for this file, as the publisher recorded it.
         let published = state_marker.lock().await.processing_phase.progress_by_file.get(file_name).map_or(0, |f| f.messages_published);
@@ -640,39 +661,9 @@ async fn run_with_connection(
             s.active_connections.insert(*data_type, file_name.to_string());
         }
 
-        // A skipped line is a record that was never published. Past the configured limit the
-        // file is not extracted: announcing it complete would let a downstream stale-row purge
-        // delete the rows those lines should have refreshed.
-        let skip_limit_error = (skipped_lines > config.max_skipped_lines).then(|| {
-            format!(
-                "{}: {} unparsable line(s) skipped (first line number(s): {:?}), more than MUSICBRAINZ_MAX_SKIPPED_LINES={}",
-                file_name, skipped_lines, parse_summary.first_skipped_lines, config.max_skipped_lines
-            )
-        });
-        if let Some(reason) = skip_limit_error {
-            error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
-            record_file_error(state, &state_marker, reason).await;
-            file_success = false;
-        }
         {
             let mut s = state.write().await;
             s.skipped_lines.add(*data_type, skipped_lines);
-        }
-
-        // A file that read cleanly but holds no records, or far fewer than the last completed
-        // version, is not announced: a downstream purge would delete every record it lacks.
-        if file_success {
-            match floor.check(file_name, *data_type, total_count) {
-                CountVerdict::Pass => {}
-                CountVerdict::Accepted(reason) => {
-                    warn!("⚠️ Announcing MusicBrainz {} below the record floor — {}", data_type, reason);
-                }
-                CountVerdict::Refused(reason) => {
-                    error!("❌ Failing MusicBrainz {} extraction — {}", data_type, reason);
-                    record_file_error(state, &state_marker, reason).await;
-                    file_success = false;
-                }
-            }
         }
 
         if !file_success {
@@ -811,6 +802,170 @@ async fn run_with_connection(
     }
 
     Ok(success)
+}
+
+/// [`jsonl_parser::survey_mb_jsonl_file`] on a blocking thread. The outer `Result` is the
+/// thread's (a panic), the inner one the survey's.
+async fn survey_on_blocking_thread(
+    path: PathBuf,
+    data_type: DataType,
+    build_discogs_map: bool,
+    shutdown: &CancellationToken,
+) -> Result<Result<jsonl_parser::Survey>> {
+    let shutdown = shutdown.clone();
+    Ok(tokio::task::spawn_blocking(move || jsonl_parser::survey_mb_jsonl_file(&path, data_type, build_discogs_map, &shutdown)).await?)
+}
+
+/// Hold what a file holds to `MUSICBRAINZ_MAX_SKIPPED_LINES`, then to the record floor. A
+/// skipped line is a record that is never published; past the limit the file is not extracted,
+/// because announcing it complete would let a downstream stale-row purge delete the rows those
+/// lines should have refreshed. A file that holds no records, or far fewer than the last
+/// completed version, is refused for the same reason.
+fn judge_file(
+    file_name: &str,
+    data_type: DataType,
+    summary: &jsonl_parser::ParseSummary,
+    max_skipped_lines: u64,
+    floor: &RecordFloor,
+) -> CountVerdict {
+    if summary.skipped_lines > max_skipped_lines {
+        return CountVerdict::Refused(format!(
+            "{}: {} line(s) that cannot be published (first line number(s): {:?}), more than MUSICBRAINZ_MAX_SKIPPED_LINES={}",
+            file_name, summary.skipped_lines, summary.first_skipped_lines, max_skipped_lines
+        ));
+    }
+    floor.check(file_name, data_type, summary.records)
+}
+
+/// One dump file to publish, and what publishing it reports to.
+struct FileJob<'a> {
+    config: &'a ExtractorConfig,
+    state: &'a Arc<RwLock<ExtractorState>>,
+    state_marker: &'a Arc<tokio::sync::Mutex<StateMarker>>,
+    marker_path: &'a std::path::Path,
+    file_name: &'a str,
+    file_path: &'a std::path::Path,
+    data_type: DataType,
+    version: &'a str,
+    /// The artist pass's MBID→Discogs ID map, for the artist file only.
+    discogs_map: Option<HashMap<String, i64>>,
+    mq: &'a Arc<dyn MessagePublisher>,
+    /// The file's `extract` span, which the parse and publish spans hang off.
+    extract_span: &'a tracing::Span,
+}
+
+/// Publish every record of one dump file: blocking JSONL parser -> async batcher -> async
+/// publisher. Returns what the parser read, whether every stage succeeded, and, when the file
+/// could not be read, why. Failures are already logged and recorded.
+async fn publish_file(job: FileJob<'_>) -> (jsonl_parser::ParseSummary, bool, Option<String>) {
+    let FileJob { config, state, state_marker, marker_path, file_name, file_path, data_type, version, discogs_map, mq, extract_span } = job;
+
+    // Create channel for parser -> batcher -> publisher pipeline
+    let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
+    let (batch_sender, batch_receiver) = mpsc::channel::<Vec<DataMessage>>(100);
+
+    // Built here, while the root span is in scope, so it becomes its child; then entered
+    // INSIDE the closure, which is where the parse actually runs — `spawn_blocking` does
+    // not carry the current span across the thread boundary any more than `spawn` does.
+    let parse_span = extract_span.in_scope(telemetry::parse_span);
+    let parser_path = file_path.to_path_buf();
+    let parser_version = version.to_string();
+    let progress_interval = config.progress_log_interval as u64;
+    let parser_handle = tokio::task::spawn_blocking(move || {
+        let _entered = parse_span.enter();
+        jsonl_parser::parse_mb_jsonl_file(&parser_path, data_type, parse_sender, discogs_map.as_ref(), &parser_version, progress_interval)
+    });
+
+    // Spawn batcher — share the same state_marker Arc across all iterations
+    let batcher_config = BatcherConfig {
+        batch_size: config.batch_size,
+        data_type,
+        state: state.clone(),
+        state_marker: state_marker.clone(),
+        marker_path: marker_path.to_path_buf(),
+        file_name: file_name.to_string(),
+        state_save_interval: config.state_save_interval,
+    };
+    let batcher_handle = tokio::spawn(async move { message_batcher(parse_receiver, batch_sender, batcher_config).await });
+
+    // Spawn publisher
+    let pub_mq = mq.clone();
+    let publisher_config = PublisherConfig {
+        data_type,
+        state: state.clone(),
+        state_marker: state_marker.clone(),
+        marker_path: marker_path.to_path_buf(),
+        file_name: file_name.to_string(),
+        state_save_interval: config.state_save_interval,
+    };
+    // The publisher task runs under the root span so each batch's PRODUCER span is a
+    // child of this file's `extract`, not a detached root.
+    let publish_parent = extract_span.clone();
+    let publisher_handle = tokio::spawn(async move { message_publisher(batch_receiver, pub_mq, publisher_config).await }.instrument(publish_parent));
+
+    // Wait for all stages — use per-file success flag to avoid cross-file bleed
+    let mut file_success = true;
+
+    // The parser fails only when it cannot read the file: it is missing, or its xz stream
+    // is cut short or corrupt. Lines it cannot parse are skipped and counted, not errors.
+    let mut read_error = None;
+    let parse_summary = match parser_handle.await {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(e)) => {
+            error!("❌ MusicBrainz parser failed for {}: {:#}", data_type, e);
+            telemetry::record_error(telemetry::Stage::Parse);
+            record_file_error(state, state_marker, format!("{file_name}: reading the file failed: {e:#}")).await;
+            file_success = false;
+            read_error = Some(format!("{e:#}"));
+            jsonl_parser::ParseSummary::default()
+        }
+        Err(e) => {
+            error!("❌ MusicBrainz parser task panicked for {}: {:#}", data_type, e);
+            telemetry::record_error(telemetry::Stage::Parse);
+            record_file_error(state, state_marker, format!("{file_name}: the parser task panicked: {e:#}")).await;
+            file_success = false;
+            jsonl_parser::ParseSummary::default()
+        }
+    };
+
+    let batcher_error = match batcher_handle.await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => {
+            error!("❌ MusicBrainz batcher failed for {}: {:#}", data_type, e);
+            Some(format!("{file_name}: batching failed: {e:#}"))
+        }
+        Err(e) => {
+            error!("❌ MusicBrainz batcher task panicked for {}: {:#}", data_type, e);
+            Some(format!("{file_name}: the batcher task panicked: {e:#}"))
+        }
+    };
+
+    let publisher_failed = match publisher_handle.await {
+        Ok(Ok(())) => false,
+        Ok(Err(e)) => {
+            // Already counted and recorded by the publisher, with what the broker confirmed.
+            error!("❌ MusicBrainz publisher failed for {}: {:#}", data_type, e);
+            true
+        }
+        Err(e) => {
+            error!("❌ MusicBrainz publisher task panicked for {}: {:#}", data_type, e);
+            telemetry::record_error(telemetry::Stage::Publish);
+            record_file_error(state, state_marker, format!("{file_name}: the publisher task panicked: {e:#}")).await;
+            true
+        }
+    };
+    // A batcher fails on its own only when it cannot hand a batch on; once the publisher
+    // has failed that is the publisher's error, already counted, not a second one.
+    if let Some(message) = batcher_error {
+        if !publisher_failed {
+            record_file_error(state, state_marker, message).await;
+        }
+        file_success = false;
+    }
+    if publisher_failed {
+        file_success = false;
+    }
+    (parse_summary, file_success, read_error)
 }
 
 /// Count a failure while processing a file: on `/health` (`errors`) and `/metrics`

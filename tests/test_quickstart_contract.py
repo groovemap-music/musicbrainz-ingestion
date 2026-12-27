@@ -107,6 +107,15 @@ class ComposeTest(unittest.TestCase):
         # Ignored once definitions load: setting them would only suggest a login that does not exist.
         self.assertNotIn("RABBITMQ_DEFAULT_", COMPOSE)
 
+    def test_broker_and_its_health_check_run_as_the_rabbitmq_user(self) -> None:
+        # `docker exec`, which runs the health check, takes the container's user. Run as root, the
+        # check's rabbitmq-diagnostics can create the Erlang cookie before the server does, owned
+        # by root, and the broker then cannot boot.
+        broker = service("rabbitmq")
+        self.assertRegex(broker, r"(?m)^    user: rabbitmq\s*$")
+        self.assertIn('test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]', broker)
+        self.assertNotRegex(broker, r"(?m)^\s*user: (root|0)\b")
+
     def test_nothing_is_published_beyond_loopback(self) -> None:
         ports = re.findall(r'^\s*- "([^"]+)"\s*$', "".join(re.findall(r"^    ports:\n((?:      - .*\n)+)", COMPOSE, re.MULTILINE)), re.MULTILINE)
         self.assertEqual(sorted(ports), ["127.0.0.1:15672:15672", "127.0.0.1:8000:8000"])

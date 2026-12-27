@@ -43,7 +43,7 @@ A completed file has `messages_published == records_extracted`. A file that fail
 
 When the file's parse finishes, the marker also records `skipped_lines` and
 `first_skipped_lines` for it, whether or not the file completes (see
-[Unparsable lines](extraction.md#unparsable-lines)).
+[Lines that cannot be published](extraction.md#lines-that-cannot-be-published)).
 
 Checkpoint write failures are logged as warnings and do not stop the data pipeline. The
 extractor also writes the marker at phase transitions and file completion; those

@@ -102,9 +102,10 @@ retry runs. `POST /trigger` still starts a run at once.
 While a file is parsed, the service logs a progress line every `PROGRESS_LOG_INTERVAL`
 records (default 100000, a positive integer).
 
-The published entities are `artists`, `labels`, `release-groups`, and `releases`. A first
-artist pass builds an MBID-to-Discogs-ID map used only to enrich MusicBrainz relationship
-targets. Entity URL relations may add `discogs_artist_id`, `discogs_label_id`,
+The published entities are `artists`, `labels`, `release-groups`, and `releases`. Each file
+is [checked before it is published](#checked-before-publishing). For the artist file the same
+read builds an MBID-to-Discogs-ID map used only to enrich MusicBrainz relationship targets; it
+is skipped in a run that publishes no artists. Entity URL relations may add `discogs_artist_id`, `discogs_label_id`,
 `discogs_master_id`, or `discogs_release_id`; records without those cross-references are
 still published.
 
@@ -143,16 +144,27 @@ fixtures are under `src/musicbrainz/tests/fixtures/media/` and
 contract](../contracts/catalog-events/README.md) for the generated event schema and
 fixture rules.
 
-## Unparsable lines
+## Lines that cannot be published
 
-A non-empty dump line that does not parse into a record is skipped, and never published, but
-it is not silent. A record is a JSON object whose `id` is a string MBID, a UUID in its
-hyphenated `8-4-4-4-12` hex form. So a line that is not valid JSON is skipped, and so is valid
-JSON that is not a record: `42`, `[]`, an object with no `id`, or one whose `id` is not a
-string MBID. Such a line has no identity to publish under, so it is never given a placeholder
-id. The parser counts the skipped lines of each file and logs the first five at
-`warning`, each with its line number and the full parse error, then a `warning` summary with
-the count and those line numbers. The count is also reported:
+A non-empty dump line that cannot be published is skipped, and never published, but it is not
+silent. A record is a JSON object whose `id` is a string MBID, a UUID in its hyphenated
+`8-4-4-4-12` hex form. So a line that is not valid JSON is skipped, and so is valid JSON that is
+not a record: `42`, `[]`, an object with no `id`, or one whose `id` is not a string MBID. Such a
+line has no identity to publish under, so it is never given a placeholder id.
+
+A record is also skipped when it lacks its **essential field**: `name` for artists and labels,
+`title` for releases and release groups (published as `name`). The field must be a string that
+is not empty or only whitespace; a missing, `null`, blank, numeric or other value is skipped.
+Without it, every consumer would overwrite a good row with a nameless one, and the record
+floor would not notice, because the count is unchanged. MusicBrainz has no real record of
+these types without one: the column is `NOT NULL`, the editor requires a value, and an untitled
+or unnamed entity gets a placeholder such as `[untitled]` or `[unknown]`, which is published
+like any other name. So a record without one means a damaged line or an upstream change of
+shape, such as a renamed field, and the default limit of `0` fails the file.
+
+The first five skipped lines of each file are logged at `warning`, each with its line number
+and the full cause, then a `warning` summary with the count and those line numbers. The count
+is also reported:
 
 - in the [state marker](state-marker-system.md), per file as `skipped_lines` and
   `first_skipped_lines` under `processing_phase.progress_by_file`, and in total as
@@ -179,8 +191,9 @@ marker keeps the newest 20 causes per phase across the runs of a version: publis
 `publishing_phase.errors`, the rest in `processing_phase.errors`, download failures in
 `download_phase.errors`.
 
-A file with more skipped lines than `MUSICBRAINZ_MAX_SKIPPED_LINES` (default `0`) fails. It
-publishes no `file_complete`, is not marked completed, records the reason in
+A file with more skipped lines than `MUSICBRAINZ_MAX_SKIPPED_LINES` (default `0`) fails. It is
+[checked before it is published](#checked-before-publishing), so none of its records are sent.
+It publishes no `file_complete`, is not marked completed, records the reason in
 `processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
 reports failure. This matters because consumers purge rows the extraction did not refresh
 once `extraction_complete` arrives: a dropped line would otherwise become a deleted row
@@ -199,7 +212,7 @@ count is therefore held to a floor:
   at most `100`) below the count the **last completed version** announced is refused.
 
 A file that falls below the floor fails as a file with too many skipped lines does: it
-publishes no `file_complete`, is not marked completed, records the reason in
+publishes none of its records and no `file_complete`, is not marked completed, records the reason in
 `processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
 reports failure. Before `extraction_complete` the whole version is checked again, so a type
 with no dump file, or one completed in an earlier session, is held to the same floor.
@@ -215,6 +228,47 @@ records), set `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` to that dump version, e.g.
 `MUSICBRAINZ_ACCEPT_RECORD_COUNTS=20260101-000001`, and trigger a run. The refusal message
 names the exact value. The override applies to that version only, so it cannot stay switched
 on for the next dump; the accepted counts become the new baseline.
+
+## Checked before publishing
+
+Before a file's first record is published, the whole file is read once and counted: its
+records, and its lines that cannot be published. Those counts are held to
+`MUSICBRAINZ_MAX_SKIPPED_LINES` and the record floor. A file that fails either sends none of its
+records, so a consumer never receives part of a file that will not be announced. The publishing
+pass that follows decides each line with the same check, and a file whose second read counts
+differently fails too. For the artist file the check is the same read that builds the
+MBID-to-Discogs-ID map, so it adds no read.
+
+The check costs about as much as decompressing the file. Measured on one core of an Apple M1
+Pro, with a release build, on a synthetic release file shaped like the dump (100,000 releases
+with 8 to 16 tracks each, credits and relations: 1.17 GB of JSON, 270 MB as `.jsonl.xz` at
+preset 1), it reads about 75 MB of JSON a second, or about 6,400 releases a second, of which
+plain `xz -dc` accounts for about 11.5 of the 15.5 seconds. MusicBrainz holds roughly 5 million
+releases, so at that line size the release file takes about 13 minutes more, and the release
+group file a minute or two. The time scales with the file's uncompressed size, so a dump whose
+lines are half as long takes half as long. Publishing the same records costs far more: at the
+650 to 900 records a second measured on a debug build against a local broker, the release file
+takes 1.5 to 2 hours.
+
+## A refusal is remembered
+
+A file refused by the skip limit or the floor is recorded in the [state
+marker](state-marker-system.md) under `processing_phase.refusals`, with the reason, the counts
+it was found to hold, the checksum of its bytes and the limits it was held to:
+`MUSICBRAINZ_MAX_SKIPPED_LINES`, `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`, whether
+`MUSICBRAINZ_ACCEPT_RECORD_COUNTS` names the version, and the last completed version's count
+for the type. A refused version is [retried](#failed-runs-and-retries) like any failed run, but while
+the bytes and every one of those limits are unchanged, a retry neither reads nor publishes the
+file again. It logs `❌ Not publishing MusicBrainz <type>` and records, on `/health` in `errors`
+and in `processing_phase.errors`,
+`<file>: not read or published again; it was refused at <time> on the same bytes (sha256 <checksum>) under the same limits: <reason>`.
+The run still fails, so `/health` stays `unhealthy` with HTTP 503 and the version is not
+announced.
+
+The file is judged again, from a fresh read, as soon as one of them changes: a new download of
+the file with other bytes, a changed limit (after a restart with the new setting), the override
+set for the version, or a new baseline. A forced run (`{"force_reprocess": true}`) also judges
+every file again. A file that completes leaves no refusal behind.
 
 ## Publication and HTTP control
 
