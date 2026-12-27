@@ -493,3 +493,19 @@ fn test_from_env_normalises_dump_url_without_trailing_slash() {
     }
     assert_eq!(config.musicbrainz_dump_url, "http://127.0.0.1:54224/json-dumps/");
 }
+
+/// `RABBITMQ_OUTAGE_LIMIT_SECS`: unset or blank is the default of 10 minutes; a whole number of
+/// seconds, 0 included, is taken as it is; anything else stops startup and names the setting.
+#[test]
+fn test_parse_broker_outage_limit() {
+    assert_eq!(parse_broker_outage_limit(None).unwrap(), Duration::from_secs(600));
+    assert_eq!(parse_broker_outage_limit(Some("  ")).unwrap(), Duration::from_secs(600));
+    assert_eq!(parse_broker_outage_limit(Some("0")).unwrap(), Duration::ZERO);
+    assert_eq!(parse_broker_outage_limit(Some(" 120 ")).unwrap(), Duration::from_secs(120));
+    for bad in ["10m", "-1", "1.5", "ten"] {
+        let err = parse_broker_outage_limit(Some(bad)).expect_err(bad);
+        assert!(format!("{err:#}").contains("RABBITMQ_OUTAGE_LIMIT_SECS"), "{err:#}");
+        assert!(format!("{err:#}").contains(bad), "the value is named: {err:#}");
+    }
+    assert_eq!(ExtractorConfig::default().broker_outage_limit, DEFAULT_BROKER_OUTAGE_LIMIT);
+}

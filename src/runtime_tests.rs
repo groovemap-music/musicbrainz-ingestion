@@ -105,6 +105,7 @@ async fn test_message_batcher_basic() {
         marker_path,
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
     };
     let batcher = message_batcher(parse_receiver, batch_sender, batcher_config);
 
@@ -156,6 +157,7 @@ async fn test_message_batcher_respects_batch_size() {
         marker_path,
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
     };
     let batcher = message_batcher(parse_receiver, batch_sender, batcher_config);
     tokio::spawn(batcher);
@@ -199,6 +201,7 @@ async fn test_message_batcher_timeout_flush() {
         marker_path,
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
     };
     let batcher = message_batcher(parse_receiver, batch_sender, batcher_config);
     let batcher_handle = tokio::spawn(batcher);
@@ -417,6 +420,7 @@ async fn test_message_batcher_triggers_state_save() {
         marker_path: marker_path.clone(),
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: save_interval,
+        shutdown: CancellationToken::new(),
     };
 
     tokio::spawn(async move {
@@ -550,6 +554,7 @@ async fn test_message_batcher_multiple_batch_sizes() {
         marker_path,
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: 50000,
+        shutdown: CancellationToken::new(),
     };
 
     tokio::spawn(async move {
@@ -592,6 +597,7 @@ async fn test_message_batcher_empty_input() {
         marker_path,
         file_name: "test_file.xml.gz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
     };
 
     let handle = tokio::spawn(async move { message_batcher(parse_receiver, batch_sender, batcher_config).await });
@@ -784,4 +790,416 @@ fn test_record_error_counts_every_error_and_keeps_the_newest_messages() {
     assert_eq!(state.recent_errors.len(), MAX_PHASE_ERRORS);
     assert_eq!(state.recent_errors.front(), Some(&"error 3".to_string()));
     assert_eq!(state.recent_errors.back(), Some(&format!("error {}", MAX_PHASE_ERRORS + 2)));
+}
+
+// ── stopping and broker outages ─────────────────────────────────────────────────────────────
+
+use crate::message_queue::{BatchPublishError, Unroutable};
+use crate::types::Message;
+
+fn data_message(n: usize) -> DataMessage {
+    DataMessage { id: format!("m{n}"), sha256: String::new(), data: serde_json::json!({"n": n}), dump_version: "20260101".to_string() }
+}
+
+/// How the scripted broker answers one `publish_batch` call.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// Confirm every message.
+    Confirm,
+    /// Confirm this many messages, then lose the connection.
+    DropConnectionAfter(usize),
+    /// Confirm this many messages, then return the next one as unroutable.
+    UnroutableAfter(usize),
+}
+
+/// A broker that answers each `publish_batch` with the next scripted [`Answer`] (the last one is
+/// repeated), and keeps every message it confirmed, in order.
+struct ScriptedBroker {
+    answers: std::sync::Mutex<VecDeque<Answer>>,
+    confirmed: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
+    /// Each `publish_batch` takes this long before it answers.
+    delay: Duration,
+}
+
+impl ScriptedBroker {
+    fn new(answers: impl IntoIterator<Item = Answer>) -> Arc<Self> {
+        Self::slow(answers, Duration::ZERO)
+    }
+
+    fn slow(answers: impl IntoIterator<Item = Answer>, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            answers: std::sync::Mutex::new(answers.into_iter().collect()),
+            confirmed: Default::default(),
+            calls: Default::default(),
+            delay,
+        })
+    }
+
+    fn confirmed(&self) -> Vec<String> {
+        self.confirmed.lock().unwrap().clone()
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MessagePublisher for ScriptedBroker {
+    async fn setup_exchange(&self, _data_type: DataType) -> Result<()> {
+        Ok(())
+    }
+
+    async fn publish(&self, _message: Message, _data_type: DataType) -> Result<()> {
+        Ok(())
+    }
+
+    async fn publish_batch(&self, messages: Vec<DataMessage>, _data_type: DataType) -> std::result::Result<(), BatchPublishError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.delay.is_zero() {
+            sleep(self.delay).await;
+        }
+        let answer = {
+            let mut answers = self.answers.lock().unwrap();
+            if answers.len() > 1 { answers.pop_front() } else { answers.front().copied() }
+        };
+        let (keep, cause) = match answer.unwrap_or(Answer::Confirm) {
+            Answer::Confirm => (messages.len(), None),
+            Answer::DropConnectionAfter(n) => (n.min(messages.len()), Some(anyhow::anyhow!("Failed to publish message: connection reset by peer"))),
+            Answer::UnroutableAfter(n) => (
+                n.min(messages.len()),
+                Some(anyhow::Error::new(Unroutable {
+                    exchange: "groovemap-musicbrainz-artists".into(),
+                    reply_code: 312,
+                    reply_text: "NO_ROUTE".into(),
+                })),
+            ),
+        };
+        let mut messages = messages;
+        let unsent = messages.split_off(keep);
+        self.confirmed.lock().unwrap().extend(messages.into_iter().map(|m| m.id));
+        match cause {
+            Some(cause) => Err(BatchPublishError { confirmed: keep as u64, unsent, cause }),
+            None => Ok(()),
+        }
+    }
+
+    async fn send_file_complete(&self, _: DataType, _: &str, _: u64, _: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send_extraction_complete(
+        &self,
+        _: &str,
+        _: chrono::DateTime<chrono::Utc>,
+        _: HashMap<String, u64>,
+        _: HashMap<String, u64>,
+        _: &[DataType],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A publisher run over `batches` of `batch_size` messages, numbered from 0.
+struct PublisherRun {
+    state: Arc<RwLock<ExtractorState>>,
+    marker: Arc<tokio::sync::Mutex<StateMarker>>,
+    _dir: tempfile::TempDir,
+    sender: Option<mpsc::Sender<Vec<DataMessage>>>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+const FILE: &str = "artist.jsonl.xz";
+
+impl PublisherRun {
+    async fn start(broker: &Arc<ScriptedBroker>, outage_limit: Duration, shutdown: &CancellationToken, batches: usize, batch_size: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        let mut marker = StateMarker::new("20260101".to_string());
+        marker.start_file_processing(FILE);
+        let marker = Arc::new(tokio::sync::Mutex::new(marker));
+        let (sender, receiver) = mpsc::channel(batches.max(1));
+        for b in 0..batches {
+            sender.send((b * batch_size..(b + 1) * batch_size).map(data_message).collect()).await.unwrap();
+        }
+        let config = PublisherConfig {
+            data_type: DataType::Artists,
+            state: state.clone(),
+            state_marker: marker.clone(),
+            marker_path: dir.path().join("marker.json"),
+            file_name: FILE.to_string(),
+            state_save_interval: 5000,
+            shutdown: shutdown.clone(),
+            outage_limit,
+            outage_clock: OutageClock::default(),
+        };
+        let handle = tokio::spawn(message_publisher(receiver, broker.clone(), config));
+        Self { state, marker, _dir: dir, sender: Some(sender), handle }
+    }
+
+    /// No more batches: the publisher ends once it has published the ones queued.
+    fn close(&mut self) {
+        self.sender.take();
+    }
+
+    async fn published(&self) -> u64 {
+        self.marker.lock().await.processing_phase.progress_by_file[FILE].messages_published
+    }
+
+    async fn publishing_errors(&self) -> Vec<String> {
+        self.marker.lock().await.publishing_phase.errors.clone()
+    }
+}
+
+fn ids(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|n| format!("m{n}")).collect()
+}
+
+/// F4: a broker restart drops the connection part-way through a batch. The messages it had not
+/// confirmed are published again once it is back, in order, and the file loses nothing.
+#[tokio::test]
+async fn test_publisher_publishes_the_unconfirmed_rest_of_a_batch_again_after_a_broker_restart() {
+    let broker = ScriptedBroker::new([
+        Answer::Confirm,
+        Answer::DropConnectionAfter(2),
+        // The broker is still down: nothing is confirmed on the first attempts to reconnect.
+        Answer::DropConnectionAfter(0),
+        Answer::DropConnectionAfter(0),
+        Answer::Confirm,
+    ]);
+    let mut run = PublisherRun::start(&broker, Duration::from_secs(60), &CancellationToken::new(), 3, 5).await;
+    run.close();
+
+    (&mut run.handle).await.unwrap().expect("an outage shorter than the limit is waited out");
+
+    assert_eq!(broker.confirmed(), ids(0..15), "every message once, in order");
+    assert_eq!(run.published().await, 15);
+    assert!(run.publishing_errors().await.is_empty(), "a broker restart that was waited out is not an error");
+    assert_eq!(run.state.read().await.error_count, 0);
+}
+
+/// F4: an outage longer than `RABBITMQ_OUTAGE_LIMIT_SECS` fails the file, and says why.
+#[tokio::test]
+async fn test_publisher_fails_the_file_once_the_broker_has_been_down_for_the_limit() {
+    let broker = ScriptedBroker::new([Answer::DropConnectionAfter(3), Answer::DropConnectionAfter(0)]);
+    let mut run = PublisherRun::start(&broker, Duration::from_millis(60), &CancellationToken::new(), 2, 5).await;
+    run.close();
+
+    let err = (&mut run.handle).await.unwrap().expect_err("a broker that stays down fails the file");
+
+    let text = format!("{err:#}");
+    assert!(text.contains("more than RABBITMQ_OUTAGE_LIMIT_SECS=0"), "{text}");
+    assert!(text.contains("connection reset by peer"), "the cause is kept: {text}");
+    assert!(broker.calls() > 2, "it was retried with backoff before giving up");
+    assert_eq!(run.published().await, 3, "only what the broker confirmed counts");
+    let errors = run.publishing_errors().await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("publishing failed after 3 confirmed message(s)"), "{errors:?}");
+    assert_eq!(run.state.read().await.error_count, 1);
+}
+
+/// A message returned as unroutable is not waited out: no queue gets bound by itself.
+#[tokio::test]
+async fn test_publisher_fails_at_once_on_an_unroutable_message() {
+    let broker = ScriptedBroker::new([Answer::UnroutableAfter(1)]);
+    let mut run = PublisherRun::start(&broker, Duration::from_secs(600), &CancellationToken::new(), 1, 5).await;
+    run.close();
+
+    let err = (&mut run.handle).await.unwrap().expect_err("unroutable fails the file");
+
+    assert!(format!("{err:#}").contains("unroutable"), "{err:#}");
+    assert_eq!(broker.calls(), 1, "not published again");
+    assert_eq!(run.published().await, 1);
+}
+
+/// F4: SIGTERM while the broker is down ends the wait at once, with no error recorded.
+#[tokio::test]
+async fn test_publisher_stops_at_once_on_shutdown_while_waiting_for_the_broker() {
+    let broker = ScriptedBroker::new([Answer::DropConnectionAfter(2), Answer::DropConnectionAfter(0)]);
+    let shutdown = CancellationToken::new();
+    let run = PublisherRun::start(&broker, Duration::from_secs(600), &shutdown, 3, 5).await;
+    while broker.calls() < 3 {
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), run.handle).await.expect("the publisher stops promptly");
+
+    result.unwrap().expect("a stop is not a failure");
+    assert_eq!(broker.confirmed(), ids(0..2));
+    assert_eq!(run.marker.lock().await.processing_phase.progress_by_file[FILE].messages_published, 2);
+    assert!(run.marker.lock().await.publishing_phase.errors.is_empty());
+    assert_eq!(run.state.read().await.error_count, 0);
+}
+
+/// F4: SIGTERM stops the publisher after the batch it is publishing, not at the end of the file.
+#[tokio::test]
+async fn test_publisher_stops_between_batches_on_shutdown() {
+    let broker = ScriptedBroker::slow([Answer::Confirm], Duration::from_millis(20));
+    let shutdown = CancellationToken::new();
+    let run = PublisherRun::start(&broker, Duration::from_secs(600), &shutdown, 50, 4).await;
+    while broker.calls() < 2 {
+        sleep(Duration::from_millis(2)).await;
+    }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), run.handle)
+        .await
+        .expect("the publisher stops promptly")
+        .unwrap()
+        .expect("a stop is Ok");
+
+    let confirmed = broker.confirmed();
+    assert!(confirmed.len() < 50 * 4, "it stopped before the end of the file: {} confirmed", confirmed.len());
+    assert_eq!(confirmed, ids(0..confirmed.len()), "the batch under way was finished, nothing was skipped");
+    assert_eq!(run.marker.lock().await.processing_phase.progress_by_file[FILE].messages_published, confirmed.len() as u64);
+}
+
+/// F4: on shutdown the batcher stops taking records and returns Ok, so the parser behind it stops.
+#[tokio::test]
+async fn test_message_batcher_stops_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let (record_sender, record_receiver) = mpsc::channel::<DataMessage>(4);
+    let (batch_sender, mut batch_receiver) = mpsc::channel::<Vec<DataMessage>>(1);
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_file_processing(FILE);
+    let marker_path = dir.path().join("marker.json");
+    let config = BatcherConfig {
+        batch_size: 2,
+        data_type: DataType::Artists,
+        state: Arc::new(RwLock::new(ExtractorState::default())),
+        state_marker: Arc::new(tokio::sync::Mutex::new(marker)),
+        marker_path: marker_path.clone(),
+        file_name: FILE.to_string(),
+        state_save_interval: 5000,
+        shutdown: shutdown.clone(),
+    };
+    let batcher = tokio::spawn(message_batcher(record_receiver, batch_sender, config));
+    for n in 0..3 {
+        record_sender.send(data_message(n)).await.unwrap();
+    }
+    assert_eq!(batch_receiver.recv().await.unwrap().len(), 2);
+
+    shutdown.cancel();
+    // The publisher stopped too: nothing takes batches any more.
+    drop(batch_receiver);
+    tokio::time::timeout(Duration::from_secs(2), batcher).await.expect("the batcher stops").unwrap().expect("a stop is Ok");
+
+    assert!(record_sender.send(data_message(9)).await.is_err(), "the batcher dropped its receiver, so the parser stops at its next record");
+    let saved = StateMarker::load(&marker_path).await.unwrap().expect("the marker was saved");
+    assert_eq!(saved.processing_phase.progress_by_file[FILE].records_extracted, 3);
+}
+
+/// `file_complete` and `extraction_complete` wait out an outage too, and stop on shutdown.
+#[tokio::test]
+async fn test_deliver_through_outage_retries_transient_failures_only() {
+    let shutdown = CancellationToken::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let delivered =
+        deliver_through_outage("file_complete of artist.jsonl.xz", Duration::from_secs(60), &OutageClock::default(), &shutdown, || async {
+            match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => Err(anyhow::anyhow!("Failed to establish AMQP connection: connection refused")),
+                _ => Ok("sent"),
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(delivered, Delivery::Done("sent"));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    let unroutable = deliver_through_outage("extraction_complete", Duration::from_secs(60), &OutageClock::default(), &shutdown, || async {
+        Err::<(), _>(
+            anyhow::Error::new(Unroutable { exchange: "x".into(), reply_code: 312, reply_text: "NO_ROUTE".into() }).context("Failed to send"),
+        )
+    })
+    .await;
+    assert!(format!("{:#}", unroutable.unwrap_err()).contains("unroutable"));
+
+    let gave_up = deliver_through_outage("extraction_complete", Duration::from_millis(30), &OutageClock::default(), &shutdown, || async {
+        Err::<(), _>(anyhow::anyhow!("connection refused"))
+    })
+    .await;
+    assert!(format!("{:#}", gave_up.unwrap_err()).contains("RABBITMQ_OUTAGE_LIMIT_SECS"));
+
+    shutdown.cancel();
+    let stopped = deliver_through_outage("extraction_complete", Duration::from_secs(600), &OutageClock::default(), &shutdown, || async {
+        Err::<(), _>(anyhow::anyhow!("connection refused"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(stopped, Delivery::Stopped);
+}
+
+/// A publish under way when the stop arrives may finish within the grace period; one that hangs
+/// (a broker withholding confirms) is dropped once it is over.
+#[tokio::test(start_paused = true)]
+async fn test_finish_unless_stopped_bounds_a_hanging_publish() {
+    let shutdown = CancellationToken::new();
+    let quick = {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            finish_unless_stopped(
+                async {
+                    sleep(Duration::from_millis(500)).await;
+                    "done"
+                },
+                &shutdown,
+            )
+            .await
+        })
+    };
+    let hanging = {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { finish_unless_stopped(std::future::pending::<()>(), &shutdown).await })
+    };
+    tokio::task::yield_now().await;
+    shutdown.cancel();
+
+    assert_eq!(quick.await.unwrap(), Some("done"));
+    assert_eq!(hanging.await.unwrap(), None);
+}
+
+/// One outage is timed from its start across the whole run: once a file has given up on a broker
+/// that is still down, the next publish gives up after one attempt instead of waiting the limit
+/// again. A broker that is back resets the clock.
+#[tokio::test]
+async fn test_the_outage_clock_is_shared_by_every_publish_of_a_run() {
+    let shutdown = CancellationToken::new();
+    let clock = OutageClock::default();
+    let limit = Duration::from_millis(40);
+    let down = || async { Err::<(), _>(anyhow::anyhow!("Failed to establish AMQP connection: connection refused")) };
+
+    let first = std::sync::atomic::AtomicUsize::new(0);
+    let gave_up = deliver_through_outage("file_complete of artist.jsonl.xz", limit, &clock, &shutdown, || {
+        first.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        down()
+    })
+    .await;
+    assert!(gave_up.is_err());
+    assert!(first.load(std::sync::atomic::Ordering::SeqCst) > 1, "the first publish waited out the limit");
+
+    let second = std::sync::atomic::AtomicUsize::new(0);
+    let gave_up = deliver_through_outage("file_complete of label.jsonl.xz", limit, &clock, &shutdown, || {
+        second.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        down()
+    })
+    .await;
+    assert!(format!("{:#}", gave_up.unwrap_err()).contains("RABBITMQ_OUTAGE_LIMIT_SECS"));
+    assert_eq!(second.load(std::sync::atomic::Ordering::SeqCst), 1, "the same outage is not waited out twice");
+
+    let back = deliver_through_outage("extraction_complete", limit, &clock, &shutdown, || async { Ok(()) }).await.unwrap();
+    assert_eq!(back, Delivery::Done(()));
+    let third = std::sync::atomic::AtomicUsize::new(0);
+    let _ = deliver_through_outage("file_complete of release.jsonl.xz", limit, &clock, &shutdown, || {
+        third.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        down()
+    })
+    .await;
+    assert!(third.load(std::sync::atomic::Ordering::SeqCst) > 1, "a new outage gets the whole limit again");
 }

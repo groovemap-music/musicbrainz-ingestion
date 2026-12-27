@@ -123,6 +123,12 @@ cyclonedx: bootstrap
 quickstart-smoke image="musicbrainz-ingestion:local":
     mise exec -- python scripts/quickstart_smoke.py --image "{{image}}"
 
+# A SIGTERM, a broker restart and a long broker outage in the middle of a file, against a real
+# RabbitMQ in a throwaway container and the release binary. Needs Docker; pulls the broker image
+# compose.yaml pins unless `broker-image` names one already on the machine.
+broker-outage-smoke broker-image="": build
+    mise exec -- python scripts/broker_outage_smoke.py --binary "$(mise exec -- python scripts/release_binary.py)" {{ if broker-image != "" { "--broker-image " + broker-image } else { "" } }}
+
 # The version label comes from Cargo.toml; scripts/check_image_build.py rejects a literal default.
 image:
     docker build --pull --build-arg "BUILD_VERSION=$(mise exec -- python scripts/check_image_build.py --cargo-version)" --tag musicbrainz-ingestion:local .

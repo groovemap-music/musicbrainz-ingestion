@@ -408,7 +408,7 @@ fn test_survey_counts_what_the_parser_will_publish_and_skip() {
     let (sender, _receiver) = tokio::sync::mpsc::channel(10);
     let parsed = parse_mb_jsonl_file(file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION, 100).unwrap();
 
-    assert_eq!(survey.summary, ParseSummary { records: 2, skipped_lines: 3, first_skipped_lines: vec![2, 4, 5] });
+    assert_eq!(survey.summary, ParseSummary { records: 2, skipped_lines: 3, first_skipped_lines: vec![2, 4, 5], stopped_early: false });
     assert_eq!(survey.summary, parsed);
     assert_eq!(survey.discogs_map, HashMap::from([("d3923d44-6cd0-5fb1-88d2-11c160eee1c6".to_string(), 7)]));
 
@@ -892,7 +892,7 @@ fn test_parse_mb_jsonl_file_skips_malformed_lines() {
     )
     .unwrap();
     // Only the good line is a record; the two bad ones are counted as skipped, by line number.
-    assert_eq!(summary, ParseSummary { records: 1, skipped_lines: 2, first_skipped_lines: vec![1, 3] });
+    assert_eq!(summary, ParseSummary { records: 1, skipped_lines: 2, first_skipped_lines: vec![1, 3], stopped_early: false });
     let msg = rt.block_on(receiver.recv()).unwrap();
     assert_eq!(msg.id, "d3923d44-6cd0-5fb1-88d2-11c160eee1c6");
 }
@@ -926,7 +926,7 @@ fn test_parse_mb_jsonl_file_skips_and_counts_lines_that_are_not_records() {
         crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64,
     )
     .unwrap();
-    assert_eq!(summary, ParseSummary { records: 2, skipped_lines: 4, first_skipped_lines: vec![2, 3, 4, 5] });
+    assert_eq!(summary, ParseSummary { records: 2, skipped_lines: 4, first_skipped_lines: vec![2, 3, 4, 5], stopped_early: false });
     let mut sent = Vec::new();
     while let Ok(msg) = receiver.try_recv() {
         sent.push(msg.id);
@@ -1487,4 +1487,36 @@ fn test_parse_progress_is_logged_at_the_given_interval() {
 
     let default = run(crate::config::DEFAULT_PROGRESS_LOG_INTERVAL as u64);
     assert!(!default.contains("Parsed "), "no progress line below the default interval: {default}");
+}
+
+/// F11: when the pipeline stops taking records (a shutdown stopped the batcher), the parser stops
+/// at its next record and says it stopped, instead of reporting the file finished.
+#[test]
+fn test_parse_mb_jsonl_file_reports_an_early_stop_when_the_pipeline_stops_taking_records() {
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+    use tokio::sync::mpsc;
+    use xz2::write::XzEncoder;
+
+    let content: String = (1..=10)
+        .map(|n| format!("{{\"id\":\"d3923d44-6cd0-5fb1-88d2-{n:012}\",\"name\":\"Artist {n}\",\"type\":\"Person\",\"relations\":[]}}\n"))
+        .collect();
+    let mut temp_file = NamedTempFile::new().unwrap();
+    let mut encoder = XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content.as_bytes()).unwrap();
+    temp_file.write_all(&encoder.finish().unwrap()).unwrap();
+    temp_file.flush().unwrap();
+
+    let (sender, receiver) = mpsc::channel(3);
+    let parser = {
+        let path = temp_file.path().to_path_buf();
+        std::thread::spawn(move || parse_mb_jsonl_file(&path, DataType::Artists, sender, None, TEST_DUMP_VERSION, 1000))
+    };
+    // The channel fills with 3 records and the parser blocks on the 4th; then nothing takes any.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(receiver);
+
+    let summary = parser.join().unwrap().unwrap();
+    assert!(summary.stopped_early, "{summary:?}");
+    assert_eq!(summary.records, 3, "only the records handed on are counted: {summary:?}");
 }

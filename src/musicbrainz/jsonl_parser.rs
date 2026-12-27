@@ -636,6 +636,10 @@ pub struct ParseSummary {
     pub skipped_lines: u64,
     /// The 1-based line numbers of the first [`SKIPPED_LINE_SAMPLE`] skipped lines.
     pub first_skipped_lines: Vec<u64>,
+    /// The parser stopped before the end of the file because the pipeline stopped taking
+    /// records: a shutdown, or a failed batcher or publisher. `records` and `skipped_lines`
+    /// then count only what it read. Always `false` from a survey, which fails instead.
+    pub stopped_early: bool,
 }
 
 /// Parse an xz-compressed MusicBrainz JSONL file line by line.
@@ -709,7 +713,7 @@ pub fn parse_mb_jsonl_file(
                     }
                 }
                 if sender.blocking_send(msg).is_err() {
-                    warn!("⚠️ Receiver dropped, stopping JSONL parsing");
+                    summary.stopped_early = true;
                     break;
                 }
                 summary.records += 1;
@@ -736,7 +740,17 @@ pub fn parse_mb_jsonl_file(
             summary.skipped_lines, data_type, path, summary.first_skipped_lines
         );
     }
-    info!("✅ Finished parsing {} {} MusicBrainz records from {:?} ({} line(s) skipped)", summary.records, data_type, path, summary.skipped_lines);
+    if summary.stopped_early {
+        warn!(
+            "🛑 Stopped parsing {:?} after {} {} MusicBrainz records ({} line(s) skipped): the pipeline stopped taking records",
+            path, summary.records, data_type, summary.skipped_lines
+        );
+    } else {
+        info!(
+            "✅ Finished parsing {} {} MusicBrainz records from {:?} ({} line(s) skipped)",
+            summary.records, data_type, path, summary.skipped_lines
+        );
+    }
     Ok(summary)
 }
 

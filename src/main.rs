@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use extractor::{config::ExtractorConfig, health::HealthServer, logging::EnvironmentJson, musicbrainz, runtime, telemetry};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::signal;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
     });
 
     // Set up signal handlers
-    let shutdown = setup_shutdown_handler();
+    let (shutdown, shutdown_signal) = setup_shutdown_handler();
 
     // Create factory for message queue connections
     let mq_factory: Arc<dyn runtime::MessageQueueFactory> = Arc::new(runtime::DefaultMessageQueueFactory);
@@ -103,7 +103,15 @@ async fn main() -> Result<()> {
     telemetry::shutdown_traces(trace_provider).await;
 
     match extraction_result {
-        Ok(_) => {
+        Ok(musicbrainz::LoopEnd::Interrupted) => {
+            health_handle.abort();
+            // The run was cut short, so the exit status says so: 128 + the signal's number, as if
+            // the signal had ended the process, but only after the state marker was saved.
+            let (name, code) = shutdown_signal.get().copied().unwrap_or(("shutdown signal", 143));
+            warn!("🛑 musicbrainz-ingestion stopped by {} before the run finished; state marker saved, exiting with status {}", name, code);
+            std::process::exit(code);
+        }
+        Ok(musicbrainz::LoopEnd::Idle) => {
             health_handle.abort();
             info!("✅ musicbrainz-ingestion service shutdown complete");
             Ok(())
@@ -164,7 +172,8 @@ fn startup_banner_message() -> &'static str {
     "🚀 Starting GrooveMap musicbrainz-ingestion"
 }
 
-/// Install SIGTERM/SIGINT handling and return the token they cancel.
+/// Install SIGTERM/SIGINT handling and return the token they cancel, with the name and exit
+/// status (`128 + signo`) of the first signal once one has arrived.
 ///
 /// The token is level-triggered: it stays cancelled, so code that only starts waiting after the
 /// signal (the failure cooldown, a download that begins later) still sees it. An edge-triggered
@@ -173,16 +182,19 @@ fn startup_banner_message() -> &'static str {
 /// Once tokio installs these handlers the default "terminate" action is gone for the life of the
 /// process, so the task keeps listening after the first signal: a second SIGTERM or Ctrl+C exits
 /// immediately instead of being swallowed.
-fn setup_shutdown_handler() -> CancellationToken {
+fn setup_shutdown_handler() -> (CancellationToken, Arc<OnceLock<(&'static str, i32)>>) {
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
+    let first_signal = Arc::new(OnceLock::new());
+    let received = first_signal.clone();
     // Installed here, not inside the task, so a signal that arrives before the task first runs
     // is already captured.
     let mut signals = ShutdownSignals::install();
 
     tokio::spawn(async move {
-        let (name, _) = signals.next().await;
+        let (name, code) = signals.next().await;
         info!("🛑 Received {}", name);
+        let _ = received.set((name, code));
         token.cancel();
 
         let (name, code) = signals.next().await;
@@ -190,7 +202,7 @@ fn setup_shutdown_handler() -> CancellationToken {
         std::process::exit(code);
     });
 
-    shutdown
+    (shutdown, first_signal)
 }
 
 /// The process's SIGINT and SIGTERM listeners, created once so no signal falls between waits.

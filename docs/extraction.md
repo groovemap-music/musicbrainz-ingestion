@@ -177,8 +177,9 @@ is also reported:
 ## Published counts and errors
 
 A message counts as published only when the broker confirms it: acked and routed. A nacked,
-returned or timed-out message is not counted, and neither is anything after it in its batch,
-which is not sent. Per file the [state marker](state-marker-system.md) keeps
+returned or timed-out message is not counted, and neither is anything after it in its batch
+until it is sent again (see [Stopping and broker outages](#stopping-and-broker-outages)); an
+unroutable one, and an outage longer than the limit, fail the file. Per file the [state marker](state-marker-system.md) keeps
 `records_extracted` (records read), `messages_published` (messages confirmed) and
 `batches_sent` (batches confirmed in full). A file is completed only when every record it read
 was confirmed; a file that fails is marked `failed` with both counts, and the log says
@@ -228,6 +229,52 @@ records), set `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` to that dump version, e.g.
 `MUSICBRAINZ_ACCEPT_RECORD_COUNTS=20260101-000001`, and trigger a run. The refusal message
 names the exact value. The override applies to that version only, so it cannot stay switched
 on for the next dump; the accepted counts become the new baseline.
+
+## Stopping and broker outages
+
+**One SIGTERM or Ctrl+C stops a run within seconds**, inside a container runtime's 10-second
+stop grace period, in every phase: while a file is downloaded, verified or checked, while it is
+published, and while the broker is down. While publishing, the publisher stops after the batch
+it is sending (that batch gets at most 2 seconds to be confirmed), and the batcher and parser
+stop behind it. The file is left `in_progress` in the [state marker](state-marker-system.md),
+with `records_extracted` and `messages_published` as far as they got, and the marker is saved.
+A stop is not a failure: nothing is added to `errors` or `processing_phase.errors`, nothing is
+remembered as a [refusal](#a-refusal-is-remembered), and no `file_complete` or
+`extraction_complete` is sent for what was cut short. The log says
+`🛑 Stopped MusicBrainz <type> extraction by shutdown: <confirmed> of <read> records read were confirmed by the broker`
+and `🛑 musicbrainz-ingestion stopped by SIGTERM before the run finished; state marker saved, exiting with status 143`.
+The exit status is 143 for SIGTERM and 130 for Ctrl+C when a run was cut short, and 0 when the
+service was stopped between runs. A second signal exits at once with the same status.
+
+**What the next start repeats.** It resumes the version: files already completed are skipped, a
+download that was cut short is fetched again, and the interrupted file is read and sent again
+from its first record, because the marker keeps counts, not a position in the file. The records
+of that file that were confirmed before the stop are delivered a second time. Consumers keep one
+row or node per MBID and skip a record whose content has not changed (brainztableinator upserts
+by MBID; brainzgraphinator merges by id and counts records in a ledger keyed by id), and they
+treat every completion event as a possible duplicate, so a repeated record changes nothing.
+
+**A broker outage of a few minutes is waited out.** A lost connection, a closed channel, a
+nack or a confirm that does not come back in time no longer fails the file. The messages of the
+batch the broker did not confirm are published again, in order, once it takes messages again,
+with backoff from 1 second doubling to 15 seconds, and nothing of the file is lost. The message
+whose confirm was lost may reach a consumer twice, which, as above, changes nothing. The log
+says `⚠️ The broker did not take <n> unconfirmed message(s) of <file> after <confirmed> confirmed: <cause>. Publishing again in <delay>`
+and, once it is back, `✅ The broker is taking messages again after <time>`. `file_complete` and
+`extraction_complete` are waited out the same way; after an outage `extraction_complete` is sent
+again to every exchange.
+
+**A longer outage fails clearly.** When the broker has taken nothing for
+`RABBITMQ_OUTAGE_LIMIT_SECS` (default 600), the file fails with
+`the broker took no messages for <time>, more than RABBITMQ_OUTAGE_LIMIT_SECS=<limit>: <cause>`
+in the log, on `/health` and in `publishing_phase.errors`, and the run is [retried](#failed-runs-and-retries)
+like any failed run. One outage is timed from its start across the whole run, so the files after
+the one that gave up fail after a single attempt instead of waiting the limit again. A message
+the broker returns as unroutable (no queue bound) is not waited out: it fails the file at once.
+
+`scripts/broker_outage_smoke.py` checks all of this against a real RabbitMQ in a throwaway
+container: it restarts the broker part-way through a file, stops the producer with one SIGTERM
+part-way through a file and starts it again, and keeps the broker down for longer than the limit.
 
 ## Checked before publishing
 

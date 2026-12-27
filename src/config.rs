@@ -16,6 +16,11 @@ pub const DEFAULT_DUMP_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/
 /// How many dump versions stay on disk once a version has been processed.
 pub const DEFAULT_KEEP_VERSIONS: usize = 1;
 
+/// The default of `RABBITMQ_OUTAGE_LIMIT_SECS`: how long a run waits for the broker to take
+/// messages again before it fails. Ten minutes rides out a broker restart or upgrade and a short
+/// resource alarm.
+pub const DEFAULT_BROKER_OUTAGE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 /// How long the service waits before retrying a run that failed, by consecutive failure: minutes
 /// at first, which outlasts a broker restart or a confirm timeout, then hours, for a longer
 /// outage. Every failure after the last keeps the last delay.
@@ -47,6 +52,11 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     setting("RABBITMQ_PORT", "5672", "Broker port."),
     setting("RABBITMQ_USERNAME", "groovemap", "Broker user. RABBITMQ_USERNAME_FILE reads it from a file."),
     setting("RABBITMQ_PASSWORD", "groovemap", "Broker password. RABBITMQ_PASSWORD_FILE reads it from a file."),
+    setting(
+        "RABBITMQ_OUTAGE_LIMIT_SECS",
+        "600",
+        "Seconds a run keeps retrying, with backoff, while the broker takes no messages, before it fails. A whole number; any other value stops startup.",
+    ),
     setting("MUSICBRAINZ_ROOT", "/musicbrainz-data", "Where dumps and state markers are stored."),
     setting(
         "MUSICBRAINZ_DUMP_URL",
@@ -146,6 +156,12 @@ pub struct ExtractorConfig {
     /// [`ExtractorConfig::retry_delay`]). Not read from the environment: it is
     /// [`DEFAULT_RETRY_DELAYS`] except in tests.
     pub retry_delays: Vec<Duration>,
+    /// How long a run keeps publishing again, with backoff, while the broker takes no messages
+    /// (`RABBITMQ_OUTAGE_LIMIT_SECS`, default [`DEFAULT_BROKER_OUTAGE_LIMIT`]): a lost
+    /// connection, a nack or a confirm that does not come back. The clock starts at the first
+    /// failure and is reset by the next confirmed message; past the limit the file fails.
+    /// 0 fails on the first such error.
+    pub broker_outage_limit: Duration,
 }
 
 /// Records between progress log lines while a dump file is parsed.
@@ -185,6 +201,7 @@ impl Default for ExtractorConfig {
             accept_record_counts_for: None,
             keep_versions: DEFAULT_KEEP_VERSIONS,
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
+            broker_outage_limit: DEFAULT_BROKER_OUTAGE_LIMIT,
         }
     }
 }
@@ -241,6 +258,17 @@ fn parse_keep_versions(raw: Option<&str>) -> Result<usize> {
     match value.trim().parse::<usize>() {
         Ok(n) if n >= 1 => Ok(n),
         _ => anyhow::bail!("MUSICBRAINZ_KEEP_VERSIONS must be a whole number of 1 or more, got {:?}", value),
+    }
+}
+
+/// Parse `RABBITMQ_OUTAGE_LIMIT_SECS`. Unset or blank gives [`DEFAULT_BROKER_OUTAGE_LIMIT`];
+/// anything else must be a whole number of seconds, 0 or more. A typo stops startup instead of
+/// silently giving a run more or less time to wait for the broker than the operator meant.
+pub(crate) fn parse_broker_outage_limit(raw: Option<&str>) -> Result<Duration> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(DEFAULT_BROKER_OUTAGE_LIMIT) };
+    match value.parse::<u64>() {
+        Ok(secs) => Ok(Duration::from_secs(secs)),
+        Err(_) => anyhow::bail!("RABBITMQ_OUTAGE_LIMIT_SECS must be a whole number of seconds, 0 or more, got {:?}", value),
     }
 }
 
@@ -305,6 +333,7 @@ impl ExtractorConfig {
         let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
         let keep_versions = parse_keep_versions(std::env::var("MUSICBRAINZ_KEEP_VERSIONS").ok().as_deref())?;
+        let broker_outage_limit = parse_broker_outage_limit(std::env::var("RABBITMQ_OUTAGE_LIMIT_SECS").ok().as_deref())?;
 
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         // An unparsable address falls back to loopback, the safe choice, not to every interface.
@@ -335,6 +364,7 @@ impl ExtractorConfig {
             accept_record_counts_for,
             keep_versions,
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
+            broker_outage_limit,
         })
     }
 }

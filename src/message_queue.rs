@@ -41,12 +41,7 @@ const PUBLISH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// check passes — partial-consumer loss is out of scope here.
 pub(crate) fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, String)>) -> Result<()> {
     if let Some((reply_code, reply_text)) = returned {
-        return Err(anyhow::anyhow!(
-            "Message to exchange '{}' was returned as unroutable ({} {}) — no consumer queue is bound",
-            exchange_name,
-            reply_code,
-            reply_text
-        ));
+        return Err(Unroutable { exchange: exchange_name.to_string(), reply_code, reply_text }.into());
     }
 
     if !acked {
@@ -56,41 +51,77 @@ pub(crate) fn check_confirmation(exchange_name: &str, acked: bool, returned: Opt
     Ok(())
 }
 
+/// The broker returned a message because no queue is bound to its exchange.
+///
+/// Unlike a lost connection, a nack or a confirm that does not come back in time, this does not
+/// clear up when the broker comes back: a consumer has to declare and bind its queue. Publishing
+/// it again cannot help, so the publisher fails at once instead of waiting out an outage.
+#[derive(Debug, thiserror::Error)]
+#[error("Message to exchange '{exchange}' was returned as unroutable ({reply_code} {reply_text}) — no consumer queue is bound")]
+pub struct Unroutable {
+    pub exchange: String,
+    pub reply_code: u16,
+    pub reply_text: String,
+}
+
+/// Whether publishing again could succeed where `cause` failed: anything but a message the
+/// broker returned as unroutable (see [`Unroutable`]). A connection that dropped, a channel that
+/// closed, a nack and a confirm that timed out all happen while a broker restarts or sits under
+/// a resource alarm, and clear up once it is back.
+pub fn is_transient(cause: &anyhow::Error) -> bool {
+    !cause.chain().any(|e| e.is::<Unroutable>())
+}
+
 /// A batch the broker did not confirm in full.
 ///
 /// Messages are published and confirmed one at a time, in order, so the first `confirmed`
 /// messages of the batch reached the broker and the rest did not: the one that failed was
 /// nacked, returned as unroutable or not confirmed in time, and those after it were never sent.
+/// `unsent` gives those back, the failed one first, so the caller can publish them again.
 #[derive(Debug, thiserror::Error)]
 #[error("{confirmed} message(s) of the batch confirmed, then: {cause:#}")]
 pub struct BatchPublishError {
     pub confirmed: u64,
+    /// The messages of the batch the broker did not confirm, in order.
+    pub unsent: Vec<DataMessage>,
     pub cause: anyhow::Error,
 }
 
 impl BatchPublishError {
     /// A failure before any message of the batch was confirmed.
-    pub fn none_confirmed(cause: anyhow::Error) -> Self {
-        Self { confirmed: 0, cause }
+    pub fn none_confirmed(unsent: Vec<DataMessage>, cause: anyhow::Error) -> Self {
+        Self { confirmed: 0, unsent, cause }
+    }
+
+    /// Whether publishing `unsent` again could succeed (see [`is_transient`]).
+    pub fn is_transient(&self) -> bool {
+        is_transient(&self.cause)
     }
 }
 
 /// Publish each message of a batch with `publish_one`, stopping at the first failure, and count
-/// the messages `publish_one` confirmed.
+/// the messages `publish_one` confirmed. On failure the error gives back the message that failed
+/// and every one after it.
 pub(crate) async fn publish_each<F, Fut>(messages: Vec<DataMessage>, mut publish_one: F) -> std::result::Result<(), BatchPublishError>
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    let mut pending = messages.into_iter();
     // Every message before the one at `confirmed` was confirmed.
-    for (confirmed, message) in (0u64..).zip(messages) {
-        let result = match serde_json::to_vec(&Message::Data(message)).context("Failed to serialize message") {
+    let mut confirmed = 0u64;
+    while let Some(message) = pending.next() {
+        let message = Message::Data(message);
+        let result = match serde_json::to_vec(&message).context("Failed to serialize message") {
             Ok(payload) => publish_one(payload).await,
             Err(e) => Err(e),
         };
         if let Err(cause) = result {
-            return Err(BatchPublishError { confirmed, cause });
+            let Message::Data(failed) = message else { unreachable!("wrapped as Message::Data above") };
+            let unsent = std::iter::once(failed).chain(pending).collect();
+            return Err(BatchPublishError { confirmed, unsent, cause });
         }
+        confirmed += 1;
     }
     Ok(())
 }
@@ -349,7 +380,10 @@ impl MessagePublisher for MessageQueue {
     }
 
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> std::result::Result<(), BatchPublishError> {
-        let channel = self.get_channel().await.map_err(BatchPublishError::none_confirmed)?;
+        let channel = match self.get_channel().await {
+            Ok(channel) => channel,
+            Err(cause) => return Err(BatchPublishError::none_confirmed(messages, cause)),
+        };
         let exchange_name = self.exchange_name(data_type);
 
         // One PRODUCER span per BATCH, not per message: a monthly dump is O(100M) records
@@ -394,10 +428,14 @@ impl MessagePublisher for MessageQueue {
         // Attempt all exchanges before returning, so a single failure doesn't prevent
         // other consumers from receiving the signal
         let mut errors = Vec::new();
+        let mut permanent = None;
         for data_type in data_types {
             if let Err(e) = self.publish(Message::ExtractionComplete(message.clone()), *data_type).await {
                 error!("❌ Failed to send extraction_complete to {}: {:#}", data_type, e);
                 errors.push(format!("{}: {:#}", data_type, e));
+                if permanent.is_none() && !is_transient(&e) {
+                    permanent = Some(e);
+                }
             }
         }
 
@@ -406,7 +444,13 @@ impl MessagePublisher for MessageQueue {
         } else {
             let succeeded = data_types.len() - errors.len();
             warn!("⚠️ Extraction complete sent to {}/{} exchanges (version: {})", succeeded, data_types.len(), version,);
-            return Err(anyhow::anyhow!("Failed to send extraction_complete to {} exchange(s): {}", errors.len(), errors.join("; ")));
+            let summary = format!("Failed to send extraction_complete to {} exchange(s): {}", errors.len(), errors.join("; "));
+            // Keep a failure that sending again cannot fix in the chain, so the caller does not
+            // wait out an outage for it (see `is_transient`).
+            return Err(match permanent {
+                Some(e) => e.context(summary),
+                None => anyhow::anyhow!(summary),
+            });
         }
 
         Ok(())
