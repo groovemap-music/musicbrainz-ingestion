@@ -26,6 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
 use crate::config::ExtractorConfig;
+use crate::state_marker::FileLimits;
 use crate::types::DataType;
 
 /// The record counts of the last version announced with `extraction_complete`.
@@ -110,6 +111,19 @@ impl RecordFloor {
             baseline,
             max_drop_percent: config.max_record_drop_percent.min(100),
             accepted: config.accept_record_counts_for.as_deref() == Some(version),
+        }
+    }
+
+    /// The limits a file of `data_type` is held to: `max_skipped_lines`
+    /// (`MUSICBRAINZ_MAX_SKIPPED_LINES`) and this floor as it applies to that type. A refusal is
+    /// remembered against them ([`crate::state_marker::StateMarker::remember_refusal`]).
+    pub fn limits(&self, data_type: DataType, max_skipped_lines: u64) -> FileLimits {
+        FileLimits {
+            max_skipped_lines,
+            max_record_drop_percent: self.max_drop_percent,
+            baseline_version: self.baseline.as_ref().map(|b| b.version.clone()),
+            baseline_count: self.baseline.as_ref().and_then(|b| b.record_counts.get(data_type.as_str()).copied()),
+            record_counts_accepted: self.accepted,
         }
     }
 

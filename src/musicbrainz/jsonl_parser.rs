@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use xz2::read::XzDecoder;
 
@@ -268,11 +269,53 @@ pub fn record_mbid(v: &Value) -> Result<String> {
     }
 }
 
-/// Decode one `kind` dump line and return it with its MBID; fails unless the line is a record
-/// ([`record_mbid`]), so the caller counts it as skipped instead of publishing it.
-fn parse_record_line(line: &str, kind: &str) -> Result<(Value, String)> {
+/// The dump field a record of `data_type` is never published without: `name` for artists and
+/// labels, `title` for releases and release groups. The parsers publish it as `name`.
+///
+/// MusicBrainz itself keeps no record of these four types without one: the column is `NOT NULL`
+/// in its database, its editor requires a value, and its style guidelines give an untitled or
+/// unnamed entity a placeholder such as `[untitled]` or `[unknown]`. A placeholder is a real
+/// string and is published like any other name. So a dump line without the field, or with an
+/// empty, blank or non-string one, is a damaged record or an upstream shape change (a renamed
+/// field). Published, it would overwrite a good row downstream with a nameless one, so it is
+/// skipped and counted like a line that is not a record, under `MUSICBRAINZ_MAX_SKIPPED_LINES`.
+pub fn essential_field(data_type: DataType) -> &'static str {
+    match data_type {
+        DataType::Artists | DataType::Labels => "name",
+        DataType::Releases | DataType::ReleaseGroups => "title",
+    }
+}
+
+/// Fails unless `record` carries [`essential_field`] for `data_type` as a non-blank string.
+fn check_essential_field(record: &Value, data_type: DataType) -> Result<()> {
+    let field = essential_field(data_type);
+    match record.get(field) {
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(()),
+        Some(Value::String(_)) => anyhow::bail!("record {field:?} is blank"),
+        None => anyhow::bail!("record has no {field:?}"),
+        Some(other) => anyhow::bail!("record {field:?} is a {}, not a string", json_kind(other)),
+    }
+}
+
+/// The singular MusicBrainz name of `data_type`, for messages.
+fn kind(data_type: DataType) -> &'static str {
+    match data_type {
+        DataType::Artists => "artist",
+        DataType::Labels => "label",
+        DataType::Releases => "release",
+        DataType::ReleaseGroups => "release-group",
+    }
+}
+
+/// Decode one dump line of `data_type` and return it with its MBID; fails unless the line is a
+/// record ([`record_mbid`]) that carries its [`essential_field`], so the caller counts it as
+/// skipped instead of publishing it. Both passes over a file, [`survey_mb_jsonl_file`] and
+/// [`parse_mb_jsonl_file`], decide with this one function, so they skip the same lines.
+fn parse_record_line(line: &str, data_type: DataType) -> Result<(Value, String)> {
+    let kind = kind(data_type);
     let v: Value = serde_json::from_str(line).with_context(|| format!("Failed to parse {kind} JSONL line"))?;
     let mbid = record_mbid(&v).with_context(|| format!("{kind} JSONL line is not a record"))?;
+    check_essential_field(&v, data_type).with_context(|| format!("{kind} record {mbid} cannot be published"))?;
     Ok((v, mbid))
 }
 
@@ -282,7 +325,7 @@ fn parse_record_line(line: &str, kind: &str) -> Result<(Value, String)> {
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_artist_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let (v, mbid) = parse_record_line(line, "artist")?;
+    let (v, mbid) = parse_record_line(line, DataType::Artists)?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -327,7 +370,7 @@ pub fn parse_mb_artist_line(line: &str, dump_version: &str) -> Result<DataMessag
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_label_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let (v, mbid) = parse_record_line(line, "label")?;
+    let (v, mbid) = parse_record_line(line, DataType::Labels)?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -366,7 +409,7 @@ pub fn parse_mb_label_line(line: &str, dump_version: &str) -> Result<DataMessage
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let (v, mbid) = parse_record_line(line, "release")?;
+    let (v, mbid) = parse_record_line(line, DataType::Releases)?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -416,7 +459,7 @@ pub fn parse_mb_release_line(line: &str, dump_version: &str) -> Result<DataMessa
 /// immediately before constructing the returned [`DataMessage`] — never left empty.
 /// `dump_version` is stamped on the message as given and is not part of the hash.
 pub fn parse_mb_release_group_line(line: &str, dump_version: &str) -> Result<DataMessage> {
-    let (v, mbid) = parse_record_line(line, "release-group")?;
+    let (v, mbid) = parse_record_line(line, DataType::ReleaseGroups)?;
 
     let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let url_rels = extract_url_rels(all_rels);
@@ -440,21 +483,55 @@ pub fn parse_mb_release_group_line(line: &str, dump_version: &str) -> Result<Dat
     Ok(DataMessage { id: mbid, sha256, dump_version: dump_version.to_string(), data })
 }
 
-/// First pass: build a map of MBID → Discogs ID by scanning URL relations in a JSONL file.
+/// The Discogs ID a record's URL relations point at, for `entity_type` (`artist`, `label`, ...).
+fn record_discogs_id(v: &Value, entity_type: &str) -> Option<i64> {
+    let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    extract_url_rels(all_rels).iter().find_map(|rel| {
+        if rel["type"].as_str() == Some("discogs") {
+            extract_discogs_id(rel["url"]["resource"].as_str()?, entity_type)
+        } else {
+            None
+        }
+    })
+}
+
+/// How often, in lines, [`survey_mb_jsonl_file`] checks for a shutdown request.
+const SURVEY_SHUTDOWN_CHECK_LINES: usize = 10_000;
+
+/// What [`survey_mb_jsonl_file`] found in one file, without publishing any of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Survey {
+    /// The records and skipped lines [`parse_mb_jsonl_file`] will find in the same bytes: both
+    /// passes decide line by line with the same check.
+    pub summary: ParseSummary,
+    /// MBID → Discogs ID of every record whose URL relations name one. Built only when asked
+    /// for (the artist file, whose relations are enriched with it), empty otherwise.
+    pub discogs_map: HashMap<String, i64>,
+}
+
+/// Read a whole dump file and count what publishing it would publish and skip, publishing
+/// nothing. The caller holds the counts to `MUSICBRAINZ_MAX_SKIPPED_LINES` and the record floor
+/// BEFORE the file is published, so a file that fails them sends none of its records.
 ///
 /// **Blocking:** This function performs synchronous I/O and must be run on a
 /// blocking thread via `tokio::task::spawn_blocking`.
 ///
-/// Scans the `relations` array for entries with `target-type: "url"` and `type: "discogs"`.
-/// Only lines that contain a Discogs URL relation are added to the map.
-/// Malformed lines, and lines that are not a record ([`record_mbid`]), are silently skipped:
-/// the second pass counts them.
-pub fn build_mbid_discogs_map_from_file(path: &Path, entity_type: &str) -> Result<HashMap<String, i64>> {
-    let reader = open_jsonl_reader(path, None).context(format!("Failed to open file for MBID map: {:?}", path))?;
+/// With `build_discogs_map`, the same read also builds the artist pass's MBID → Discogs ID map
+/// (see [`enrich_relations`]), so the artist file is not read once more for it.
+///
+/// The first [`SKIPPED_LINE_SAMPLE`] lines that would be skipped are logged at `warn` with their
+/// line number and cause. A file that cannot be read (its xz stream is cut short or corrupt) is
+/// an error. Fails with [`super::downloader::DownloadInterrupted`] once `shutdown` is cancelled,
+/// checked every few thousand lines, so a stop does not wait for a multi-GB file to be read.
+pub fn survey_mb_jsonl_file(path: &Path, data_type: DataType, build_discogs_map: bool, shutdown: &CancellationToken) -> Result<Survey> {
+    let reader = open_jsonl_reader(path, None).context(format!("Failed to open JSONL file to check it: {:?}", path))?;
 
-    let mut map = HashMap::new();
-
-    for line_result in reader.lines() {
+    let mut survey = Survey::default();
+    for (index, line_result) in reader.lines().enumerate() {
+        if index % SURVEY_SHUTDOWN_CHECK_LINES == 0 && shutdown.is_cancelled() {
+            return Err(super::downloader::DownloadInterrupted.into());
+        }
+        let line_number = index as u64 + 1;
         let line = match line_result {
             Ok(l) => l,
             // A read error from a compressed stream (XzDecoder) is *persistent*, not
@@ -462,35 +539,38 @@ pub fn build_mbid_discogs_map_from_file(path: &Path, entity_type: &str) -> Resul
             // subsequent read, so `continue` here would busy-loop forever at 100% CPU.
             // Treat it as fatal so the caller can fail the run instead of wedging.
             Err(e) => {
-                return Err(e).context(format!("Failed to read line during MBID map build from {:?}", path));
+                return Err(e).context(format!("Failed to read line while checking MusicBrainz JSONL {:?}", path));
             }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let v: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let Ok(mbid) = record_mbid(&v) else {
-            continue;
-        };
-        let all_rels = v["relations"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        let url_rels = extract_url_rels(all_rels);
-        if let Some(discogs_id) = url_rels.iter().find_map(|rel| {
-            if rel["type"].as_str() == Some("discogs") {
-                extract_discogs_id(rel["url"]["resource"].as_str()?, entity_type)
-            } else {
-                None
+        match parse_record_line(trimmed, data_type) {
+            Ok((v, mbid)) => {
+                survey.summary.records += 1;
+                if build_discogs_map && let Some(discogs_id) = record_discogs_id(&v, "artist") {
+                    survey.discogs_map.insert(mbid, discogs_id);
+                }
             }
-        }) {
-            map.insert(mbid, discogs_id);
+            Err(e) => {
+                survey.summary.skipped_lines += 1;
+                if survey.summary.first_skipped_lines.len() < SKIPPED_LINE_SAMPLE {
+                    survey.summary.first_skipped_lines.push(line_number);
+                    warn!("⚠️ {} line {} of {:?} cannot be published: {:#}", data_type, line_number, path, e);
+                }
+            }
         }
     }
 
-    info!("📊 Built MBID→Discogs map: {} entries from {:?}", map.len(), path);
-    Ok(map)
+    if build_discogs_map {
+        info!("📊 Built MBID→Discogs map: {} entries from {:?}", survey.discogs_map.len(), path);
+    }
+    info!(
+        "🔍 Checked {:?} before publishing it: {} {} records, {} line(s) that cannot be published",
+        path, survey.summary.records, data_type, survey.summary.skipped_lines
+    );
+    Ok(survey)
 }
 
 /// Enrich relationship entries with Discogs IDs from a lookup map.
@@ -550,8 +630,9 @@ pub const SKIPPED_LINE_SAMPLE: usize = 5;
 pub struct ParseSummary {
     /// Records parsed and sent downstream.
     pub records: u64,
-    /// Non-empty lines that were never sent: lines that are not valid JSON, and valid JSON that
-    /// is not a record ([`record_mbid`]). Blank lines are not counted.
+    /// Non-empty lines that were never sent: lines that are not valid JSON, valid JSON that is
+    /// not a record ([`record_mbid`]), and records without their [`essential_field`]. Blank
+    /// lines are not counted.
     pub skipped_lines: u64,
     /// The 1-based line numbers of the first [`SKIPPED_LINE_SAMPLE`] skipped lines.
     pub first_skipped_lines: Vec<u64>,
@@ -571,8 +652,9 @@ pub struct ParseSummary {
 /// Sends each successfully parsed [`DataMessage`] through `sender`, and logs a progress line at
 /// `info` every `progress_interval` records (`PROGRESS_LOG_INTERVAL`).
 ///
-/// A non-empty line that does not parse into a record (invalid JSON, or JSON that is not an object
-/// with a string MBID `id`) is skipped, not fatal, and is **counted**:
+/// A non-empty line that does not parse into a record (invalid JSON, JSON that is not an object
+/// with a string MBID `id`, or a record without its [`essential_field`]) is skipped, not fatal,
+/// and is **counted**:
 /// the returned [`ParseSummary`] carries how many lines were skipped and the line numbers of
 /// the first few. The first [`SKIPPED_LINE_SAMPLE`] skips are each logged at `warn` with their
 /// line number and full cause, and a file with any skips ends with a `warn` summary. Deciding
@@ -642,7 +724,7 @@ pub fn parse_mb_jsonl_file(
                     summary.first_skipped_lines.push(line_number);
                     // `{:#}` prints the whole context chain, so the serde cause (column,
                     // expected token) is in the log, not just "Failed to parse ... line".
-                    warn!("⚠️ Skipping unparsable {} line {} of {:?}: {:#}", data_type, line_number, path, e);
+                    warn!("⚠️ Skipping {} line {} of {:?}, which cannot be published: {:#}", data_type, line_number, path, e);
                 }
             }
         }
@@ -650,7 +732,7 @@ pub fn parse_mb_jsonl_file(
 
     if summary.skipped_lines > 0 {
         warn!(
-            "⚠️ Skipped {} unparsable {} line(s) in {:?}; first line number(s): {:?}",
+            "⚠️ Skipped {} {} line(s) that cannot be published in {:?}; first line number(s): {:?}",
             summary.skipped_lines, data_type, path, summary.first_skipped_lines
         );
     }

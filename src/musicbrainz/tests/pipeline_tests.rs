@@ -885,6 +885,9 @@ async fn test_skipped_lines_fail_the_file_under_the_default_limit() {
 
     assert!(!run.succeeded(), "a file with unparsable lines must fail the run under the default limit");
     assert_eq!(publisher.file_complete_for(DataType::Artists), None, "file_complete must not announce a file that lost lines");
+    // The file is checked before it is published, so none of its 7 good records went out
+    // either. Before the check came first, all 7 were published and then refused.
+    assert!(publisher.ids(DataType::Artists).is_empty(), "a file refused by the skip limit publishes none of its records");
     // The clean files still complete, and say they skipped nothing.
     let file_completes = publisher.file_completes();
     assert_eq!(file_completes.len(), 3, "{file_completes:?}");
@@ -904,7 +907,11 @@ async fn test_skipped_lines_fail_the_file_under_the_default_limit() {
     assert_eq!(artist.first_skipped_lines, vec![3, 6, 9]);
     assert_eq!(marker.processing_phase.skipped_lines, 3);
     assert!(
-        marker.processing_phase.errors.iter().any(|e| e.contains("artist.jsonl.xz") && e.contains("3 unparsable line(s)")),
+        marker
+            .processing_phase
+            .errors
+            .iter()
+            .any(|e| e.contains("artist.jsonl.xz") && e.contains("3 line(s) that cannot be published")),
         "{:?}",
         marker.processing_phase.errors
     );
@@ -960,6 +967,7 @@ async fn test_lines_that_are_not_records_fail_the_file_under_the_default_limit()
 
     assert!(!run.succeeded(), "a file with lines that are not records must fail the run under the default limit");
     assert_eq!(publisher.file_complete_for(DataType::Artists), None);
+    assert!(publisher.ids(DataType::Artists).is_empty(), "a file refused by the skip limit publishes none of its records");
     assert!(publisher.extraction_completes().is_empty(), "extraction_complete must not be sent");
     assert!(!publisher.ids(DataType::Artists).iter().any(|id| id == "unknown"));
 
@@ -992,6 +1000,86 @@ async fn test_lines_that_are_not_records_are_never_published() {
     assert_eq!(extraction_completes.len(), 1);
     assert_eq!(extraction_completes[0].record_counts["artists"], 3);
     assert_eq!(extraction_completes[0].skipped_line_counts["artists"], 4);
+}
+
+/// The judge's F6 scenario: 10 artist lines that kept their MBID but whose `name` was renamed
+/// (`artist_name`), as an upstream shape change would leave them.
+fn renamed_name_artist_lines() -> Vec<String> {
+    (1..=10)
+        .map(|n| format!(r#"{{"id": "{}", "artist_name": "Artist {n}", "kind": "Person"}}"#, mbid("artist", n)))
+        .collect()
+}
+
+/// F6: a record that kept its id but lost its name is never published. It is skipped and counted
+/// under the default limit of 0, so the artist file fails and the dump is not announced. Before
+/// the fix all 10 were published with `"name": null`, `file_complete` and `extraction_complete`
+/// followed, and every consumer overwrote 10 good rows with nulls.
+#[tokio::test]
+async fn test_records_that_lost_their_name_are_never_published_and_fail_the_file() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", renamed_name_artist_lines()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert!(publisher.ids(DataType::Artists).is_empty(), "a record without its name must never be published");
+    assert_eq!(publisher.file_complete_for(DataType::Artists), None);
+    assert!(publisher.extraction_completes().is_empty(), "the dump must not be announced complete");
+
+    let marker = harness.marker().await.unwrap();
+    let artist = &marker.processing_phase.progress_by_file["artist.jsonl.xz"];
+    assert_eq!(artist.skipped_lines, 10);
+    assert_eq!(artist.first_skipped_lines, vec![1, 2, 3, 4, 5]);
+    assert!(
+        marker.processing_phase.errors.iter().any(|e| e.contains("artist.jsonl.xz: 10 line(s) that cannot be published")),
+        "{:?}",
+        marker.processing_phase.errors
+    );
+    assert_eq!(run.state.read().await.skipped_lines.artists, 10);
+}
+
+/// Each type's essential field, `name` for artists and labels and `title` for release groups
+/// and releases: a record missing it, or holding a null, blank or non-string one, is skipped and
+/// counted like a line that is not a record. With the limit raised to tolerate one per file, only
+/// the records that carry it are published, and the completion events count the rest as skipped.
+#[tokio::test]
+async fn test_only_records_with_their_name_or_title_are_published() {
+    let mut harness = Harness::new().await;
+    harness.max_skipped_lines = 1;
+    let nameless = [
+        ("artist", format!(r#"{{"id":"{}","name":null,"relations":[]}}"#, mbid("artist", 3))),
+        ("label", format!(r#"{{"id":"{}","type":"Imprint","relations":[]}}"#, mbid("label", 3))),
+        ("release-group", format!(r#"{{"id":"{}","title":"  ","relations":[]}}"#, mbid("release-group", 3))),
+        ("release", format!(r#"{{"id":"{}","title":42,"media":[],"relations":[]}}"#, mbid("release", 3))),
+    ];
+    let mut dump = clean_dump(2);
+    for (entity, line) in &nameless {
+        let lines = vec![record_line(entity, 1), line.clone(), record_line(entity, 2)];
+        dump = with_lines(dump, entity, lines);
+    }
+    harness.serve(&dump, &[]).await;
+    let publisher = RecordingPublisher::healthy();
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    for (entity, data_type) in ENTITIES {
+        assert_eq!(publisher.ids(data_type), expected_ids(entity, 2), "{entity}");
+        let file_complete = publisher.file_complete_for(data_type).unwrap();
+        assert_eq!((file_complete.total_processed, file_complete.skipped_lines), (2, 1), "{entity}");
+        let status = &harness.marker().await.unwrap().processing_phase.progress_by_file[&dump_file_name(entity)];
+        assert_eq!(status.first_skipped_lines, vec![2], "{entity}");
+    }
+    assert!(
+        publisher
+            .published
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .all(|m| m.data["name"].as_str().is_some_and(|n| !n.trim().is_empty()))
+    );
 }
 
 /// The service loop: a dirty first run ends the loop with an error and /health at Failed, so
@@ -1340,6 +1428,7 @@ async fn test_a_count_far_below_the_last_version_is_not_announced() {
 
     assert!(!run.succeeded());
     assert_eq!(publisher.file_complete_for(DataType::Labels), None);
+    assert!(publisher.ids(DataType::Labels).is_empty(), "a file refused by the record floor publishes none of its records");
     assert_eq!(publisher.file_completes().len(), 3);
     assert!(publisher.extraction_completes().is_empty());
     let marker = harness.marker().await.unwrap();
@@ -1408,6 +1497,101 @@ async fn test_a_resumed_version_with_an_empty_completed_type_is_not_announced() 
     assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
     assert!(marker.processing_phase.errors.iter().any(|e| e.starts_with("labels: 0 labels records")), "{:?}", marker.processing_phase.errors);
     assert_eq!(run.state.read().await.extraction_status, ExtractionStatus::Failed);
+}
+
+// ── A refusal is remembered ─────────────────────────────────────────────────────────────────
+
+/// F7: a file refused before it is published is remembered against its bytes and the limits.
+/// Here artists hold 5 records against a baseline of 10, the judge's case. The refusal names its
+/// checksum and limits in the marker. The retries that follow, with the same bytes and limits,
+/// report it again on /health and in the log, and neither read nor publish the file. Before the
+/// fix the whole file was published before the floor refused it, and again on every retry, at 5
+/// minutes, 15 minutes, 1 hour, 3 hours, then four times a day.
+#[tokio::test]
+async fn test_a_refused_file_is_not_read_or_published_again_while_its_bytes_and_limits_stand() {
+    let mut harness = Harness::new().await;
+    harness
+        .set_baseline(&[(DataType::Artists, 10), (DataType::Labels, 5), (DataType::ReleaseGroups, 5), (DataType::Releases, 5)])
+        .await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let first = RecordingPublisher::healthy();
+
+    assert!(!harness.run(&first).await.succeeded());
+    assert!(first.ids(DataType::Artists).is_empty(), "the refused file publishes none of its records");
+    assert_eq!(first.file_completes().len(), 3, "the other files complete");
+    let marker = harness.marker().await.unwrap();
+    let refusal = marker.processing_phase.refusals["artist.jsonl.xz"].clone();
+    assert!(refusal.reason.starts_with("artist.jsonl.xz: 5 artists records, 50.0% fewer than the 10"), "{}", refusal.reason);
+    assert_eq!(Some(refusal.source_checksum.as_str()), marker.recorded_checksum("artist.jsonl.xz"));
+    assert_eq!((refusal.records, refusal.skipped_lines), (5, 0));
+    assert_eq!(refusal.limits.baseline_count, Some(10));
+    assert_eq!(refusal.limits.baseline_version.as_deref(), Some(PREVIOUS_VERSION));
+    assert!(!refusal.limits.record_counts_accepted);
+
+    for attempt in 1..=2 {
+        let retry = RecordingPublisher::healthy();
+        let (logs, guard) = LogCapture::start();
+        let run = harness.run(&retry).await;
+        drop(guard);
+
+        assert!(!run.succeeded(), "retry {attempt}");
+        assert_eq!(retry.published_count(), 0, "retry {attempt} publishes nothing");
+        assert!(retry.file_completes().is_empty() && retry.extraction_completes().is_empty(), "retry {attempt}");
+        let marker = harness.marker().await.unwrap();
+        assert_eq!(marker.processing_phase.refusals["artist.jsonl.xz"], refusal, "retry {attempt} must not judge the file again");
+        assert_file_status(&marker, "artist", false);
+
+        let state = run.state.read().await;
+        assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+        let health = crate::health::health_json(&state);
+        let said_so = health["errors"].as_array().unwrap().iter().filter_map(|e| e.as_str()).any(|e| {
+            e.starts_with("artist.jsonl.xz: not read or published again") && e.contains(&refusal.source_checksum) && e.contains(&refusal.reason)
+        });
+        assert!(said_so, "/health must say why the file is still refused: {health}");
+        let logs = logs.text();
+        assert!(logs.contains("Not publishing MusicBrainz artists"), "{logs}");
+        assert!(!logs.contains("Starting MusicBrainz extraction of artists"), "{logs}");
+    }
+}
+
+/// A refusal stands only under the limits it was judged by. Raising `MUSICBRAINZ_MAX_SKIPPED_LINES`
+/// past the file's skipped lines judges it again, and the file is published and announced.
+#[tokio::test]
+async fn test_a_refused_file_is_judged_again_once_a_limit_changes() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", broken_json_artist_lines()), &[]).await;
+    assert!(!harness.run(&RecordingPublisher::healthy()).await.succeeded());
+    assert!(harness.marker().await.unwrap().processing_phase.refusals.contains_key("artist.jsonl.xz"));
+
+    harness.max_skipped_lines = 3;
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Artists), [1, 2, 4, 5, 7, 8, 10].map(|n| mbid("artist", n)));
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert!(harness.marker().await.unwrap().processing_phase.refusals.is_empty(), "a completed file leaves no refusal behind");
+}
+
+/// A refusal stands only for the bytes it was judged on. Once the file is downloaded again with
+/// other bytes, here a corrected export, it is judged again, published and announced.
+#[tokio::test]
+async fn test_a_refused_file_is_judged_again_once_its_bytes_change() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(2), "artist", renamed_name_artist_lines()), &[]).await;
+    assert!(!harness.run(&RecordingPublisher::healthy()).await.succeeded());
+    let refused_checksum = harness.marker().await.unwrap().processing_phase.refusals["artist.jsonl.xz"].source_checksum.clone();
+
+    harness.serve(&clean_dump(2), &[]).await;
+    std::fs::remove_file(local_file(&harness, "artist")).unwrap();
+    let publisher = RecordingPublisher::healthy();
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded());
+    assert_eq!(publisher.ids(DataType::Artists), expected_ids("artist", 2));
+    let marker = harness.marker().await.unwrap();
+    assert_ne!(marker.recorded_checksum("artist.jsonl.xz"), Some(refused_checksum.as_str()));
+    assert!(marker.processing_phase.refusals.is_empty());
 }
 
 // ── Broker failures ─────────────────────────────────────────────────────────────────────────

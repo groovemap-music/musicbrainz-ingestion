@@ -39,11 +39,10 @@ checkpoints](state-marker-periodic-updates.md).
 `bytes_downloaded` is the file's size. The upstream `SHA256SUMS` proves the download was good.
 This checksum shows whether the local file still is.
 
-Before a run reads anything, it hashes every file it will read and compares the result with the
-recorded checksum. It reads the artist file in every run that processes anything, because the
-first pass builds the MBID map from it, and it reads every file that is not completed. A file
-downloaded earlier in the same run was hashed as it was written and is not hashed again. When a
-file:
+Before a run reads anything, it hashes every file that is not completed and compares the
+result with the recorded checksum. That includes a file refused earlier: its checksum is what
+tells whether the refusal still stands (see below). A file downloaded earlier in the same run was
+hashed as it was written and is not hashed again. When a file:
 
 - **does not match** its checksum, or cannot be opened or read, the run logs why, deletes the
   file, and downloads that entity again before processing starts;
@@ -52,7 +51,9 @@ file:
   reading them fails, and the next point applies;
 - **cannot be decoded** while it is read (an xz stream cut short or corrupt), the run deletes
   it, downloads it again, and processes it again from its first record in the same run. The
-  records published before the error are published again. If the new file is still unreadable,
+  [check before publishing](extraction.md#checked-before-publishing) reads the whole file
+  first, so this is found before any of it is published, unless the file is damaged between
+  the two reads; then the records published before the error are published again. If the new file is still unreadable,
   that file fails and the version is not announced.
 
 While a damaged file is downloaded again, the marker records the download phase as
@@ -85,3 +86,11 @@ floor](extraction.md#record-count-floor): 0 records, or a drop past
 `processing_phase.errors`. The counts of each announced version are written beside the
 version directories, to `{MUSICBRAINZ_ROOT}/.mb_last_completed_counts.json`, as the baseline
 the next version is held to. Like the markers it is runtime state and must not be committed.
+
+A file refused that way, or by `MUSICBRAINZ_MAX_SKIPPED_LINES`, is refused before any of its
+records are published, and the refusal is kept in `processing_phase.refusals[file]`: the
+`reason`, the `records` and `skipped_lines` found, the `source_checksum` of the bytes judged,
+the `limits` they were held to, and `refused_at`. While the file's recorded checksum and those
+limits are unchanged, a later run of the version reports the refusal again without reading or
+publishing the file. A file that completes, or a forced run, clears it. See [A refusal is
+remembered](extraction.md#a-refusal-is-remembered).

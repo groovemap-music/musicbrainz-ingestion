@@ -336,6 +336,102 @@ fn test_parse_mb_lines_reject_valid_json_that_is_not_a_record() {
     }
 }
 
+/// F6: a record that kept its MBID but lost its essential field (`name` for artists and labels,
+/// `title` for releases and release groups) cannot be published. The judge's case is a renamed
+/// field (`artist_name`); a missing, null, blank or non-string value is the same. Before the fix
+/// each of these parsed into a message whose `name` was `null`.
+#[test]
+fn test_parse_mb_lines_reject_records_without_their_essential_field() {
+    const MBID: &str = "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d";
+    type LineParser = fn(&str, &str) -> Result<DataMessage>;
+    let parsers: [(&str, &str, LineParser); 4] = [
+        ("artist", "name", parse_mb_artist_line),
+        ("label", "name", parse_mb_label_line),
+        ("release", "title", parse_mb_release_line),
+        ("release-group", "title", parse_mb_release_group_line),
+    ];
+    for (kind, field, parse) in parsers {
+        let lacking = [
+            (format!(r#"{{"id":"{MBID}","artist_name":"Renamed","kind":"Person"}}"#), format!("record has no \"{field}\"")),
+            (format!(r#"{{"id":"{MBID}","{field}":null}}"#), format!("record \"{field}\" is a null, not a string")),
+            (format!(r#"{{"id":"{MBID}","{field}":42}}"#), format!("record \"{field}\" is a number, not a string")),
+            (format!(r#"{{"id":"{MBID}","{field}":["A"]}}"#), format!("record \"{field}\" is a array, not a string")),
+            (format!(r#"{{"id":"{MBID}","{field}":""}}"#), format!("record \"{field}\" is blank")),
+            (format!(r#"{{"id":"{MBID}","{field}":" \t "}}"#), format!("record \"{field}\" is blank")),
+        ];
+        for (line, cause) in lacking {
+            let err = parse(&line, TEST_DUMP_VERSION).expect_err(&format!("{kind} line {line} lacks its {field}"));
+            let message = format!("{err:#}");
+            assert!(message.starts_with(&format!("{kind} record {MBID} cannot be published: ")), "{message}");
+            assert!(message.contains(&cause), "{kind} line {line}: {message}");
+        }
+        // The other entity kinds' field is not a substitute: a release needs a title, not a name.
+        let other_field = if field == "name" { "title" } else { "name" };
+        assert!(parse(&format!(r#"{{"id":"{MBID}","{other_field}":"Wrong field"}}"#), TEST_DUMP_VERSION).is_err(), "{kind}");
+    }
+}
+
+/// MusicBrainz gives untitled and unnamed entities a placeholder string, which is a real value:
+/// it is published as the record's name like any other.
+#[test]
+fn test_placeholder_names_are_published() {
+    const MBID: &str = "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d";
+    let artist = parse_mb_artist_line(&format!(r#"{{"id":"{MBID}","name":"[unknown]"}}"#), TEST_DUMP_VERSION).unwrap();
+    assert_eq!(artist.data["name"], "[unknown]");
+    let release = parse_mb_release_line(&format!(r#"{{"id":"{MBID}","title":"[untitled]"}}"#), TEST_DUMP_VERSION).unwrap();
+    assert_eq!(release.data["name"], "[untitled]");
+    let group = parse_mb_release_group_line(&format!(r#"{{"id":"{MBID}","title":"[untitled]"}}"#), TEST_DUMP_VERSION).unwrap();
+    assert_eq!(group.data["name"], "[untitled]");
+}
+
+/// Write `content` as an xz-compressed temporary dump file.
+fn xz_temp_file(content: &str) -> tempfile::NamedTempFile {
+    use std::io::Write;
+    let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(content.as_bytes()).unwrap();
+    let mut temp_file = tempfile::NamedTempFile::new().unwrap();
+    temp_file.write_all(&encoder.finish().unwrap()).unwrap();
+    temp_file.flush().unwrap();
+    temp_file
+}
+
+/// The check that runs before a file is published counts exactly what publishing it would
+/// publish and skip, and sends nothing: both passes decide each line with the same check.
+#[test]
+fn test_survey_counts_what_the_parser_will_publish_and_skip() {
+    let good = r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/7"}}]}"#;
+    let nameless = r#"{"id":"0c4f0c2e-1111-4000-8000-000000000001","artist_name":"Renamed"}"#;
+    let content = format!("{good}\n42\n\n{nameless}\nnot json\n{good}\n");
+    let file = xz_temp_file(&content);
+
+    let survey = survey_mb_jsonl_file(file.path(), DataType::Artists, true, &CancellationToken::new()).unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::channel(10);
+    let parsed = parse_mb_jsonl_file(file.path(), DataType::Artists, sender, None, TEST_DUMP_VERSION, 100).unwrap();
+
+    assert_eq!(survey.summary, ParseSummary { records: 2, skipped_lines: 3, first_skipped_lines: vec![2, 4, 5] });
+    assert_eq!(survey.summary, parsed);
+    assert_eq!(survey.discogs_map, HashMap::from([("d3923d44-6cd0-5fb1-88d2-11c160eee1c6".to_string(), 7)]));
+
+    let without_map = survey_mb_jsonl_file(file.path(), DataType::Artists, false, &CancellationToken::new()).unwrap();
+    assert_eq!(without_map.summary, survey.summary);
+    assert!(without_map.discogs_map.is_empty(), "the map is built only when asked for");
+}
+
+/// A shutdown stops the check instead of waiting for a multi-GB file to be read to its end.
+#[test]
+fn test_survey_stops_on_shutdown() {
+    let file = xz_temp_file(
+        r#"{"id":"d3923d44-6cd0-5fb1-88d2-11c160eee1c6","name":"Good Artist"}
+"#,
+    );
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+
+    let err = survey_mb_jsonl_file(file.path(), DataType::Artists, false, &shutdown).unwrap_err();
+
+    assert!(err.is::<crate::musicbrainz::downloader::DownloadInterrupted>(), "{err:#}");
+}
+
 #[test]
 fn test_is_mbid_accepts_only_hyphenated_uuids() {
     assert!(is_mbid("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"));
@@ -877,7 +973,12 @@ fn test_parse_mb_jsonl_file_counts_every_skip_and_samples_line_numbers() {
     assert_eq!(summary.first_skipped_lines, vec![3, 4, 5, 6, 7]);
 }
 
-// ─── build_mbid_discogs_map_from_file ─────────────────────────────────────────
+// ─── survey_mb_jsonl_file: the artist pass's MBID → Discogs map ──────────────
+
+/// The MBID → Discogs map the artist pass builds from `path`.
+fn artist_discogs_map(path: &std::path::Path) -> Result<HashMap<String, i64>> {
+    survey_mb_jsonl_file(path, DataType::Artists, true, &CancellationToken::new()).map(|survey| survey.discogs_map)
+}
 
 #[test]
 fn test_build_mbid_discogs_map() {
@@ -898,7 +999,7 @@ fn test_build_mbid_discogs_map() {
     temp_file.write_all(&compressed).unwrap();
     temp_file.flush().unwrap();
 
-    let map = build_mbid_discogs_map_from_file(temp_file.path(), "artist").unwrap();
+    let map = artist_discogs_map(temp_file.path()).unwrap();
     assert_eq!(map.len(), 1);
     assert_eq!(map.get("166cf591-45ff-58df-8f37-bb6cfa09ae8f"), Some(&12345i64));
     assert!(!map.contains_key("2493bbed-4ace-5b8b-aa6b-2e091d4d9fa6"));
@@ -1142,7 +1243,7 @@ fn test_parse_mb_jsonl_file_with_empty_lines() {
     assert_eq!(msg.id, "d3923d44-6cd0-5fb1-88d2-11c160eee1c6");
 }
 
-// ─── build_mbid_discogs_map_from_file: malformed lines ──────────────────────
+// ─── survey_mb_jsonl_file map: malformed lines ──────────────────────────────
 
 #[test]
 fn test_build_mbid_discogs_map_with_malformed_lines() {
@@ -1150,7 +1251,7 @@ fn test_build_mbid_discogs_map_with_malformed_lines() {
     use tempfile::NamedTempFile;
     use xz2::write::XzEncoder;
 
-    let valid_line = r#"{"id":"19c69f29-4c5b-5eb8-a168-ed3476e3895e","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
+    let valid_line = r#"{"id":"19c69f29-4c5b-5eb8-a168-ed3476e3895e","name":"Valid","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/42"}}]}"#;
     let no_id_line =
         r#"{"name":"no id field","relations":[{"type":"discogs","target-type":"url","url":{"resource":"https://www.discogs.com/artist/99"}}]}"#;
     let placeholder_id_line =
@@ -1166,7 +1267,7 @@ fn test_build_mbid_discogs_map_with_malformed_lines() {
     temp_file.write_all(&compressed).unwrap();
     temp_file.flush().unwrap();
 
-    let map = build_mbid_discogs_map_from_file(temp_file.path(), "artist").unwrap();
+    let map = artist_discogs_map(temp_file.path()).unwrap();
     // Only the valid line with id should appear (duplicated = 1 entry)
     assert_eq!(map.len(), 1);
     assert_eq!(map.get("19c69f29-4c5b-5eb8-a168-ed3476e3895e"), Some(&42i64));
@@ -1174,7 +1275,7 @@ fn test_build_mbid_discogs_map_with_malformed_lines() {
 
 #[test]
 fn test_build_mbid_discogs_map_nonexistent_file() {
-    let result = build_mbid_discogs_map_from_file(std::path::Path::new("/tmp/nonexistent-file.jsonl.xz"), "artist");
+    let result = artist_discogs_map(std::path::Path::new("/tmp/nonexistent-file.jsonl.xz"));
     assert!(result.is_err());
 }
 
@@ -1219,7 +1320,7 @@ fn test_parse_mb_jsonl_file_receiver_dropped() {
 
 // ─── truncated/corrupt .jsonl.xz: read errors must be fatal, not busy-loop ──────
 //
-// Regression for parse_mb_jsonl_file and build_mbid_discogs_map_from_file. A
+// Regression for parse_mb_jsonl_file and survey_mb_jsonl_file. A
 // corrupt or truncated xz stream makes XzDecoder return the *same* io::Error on
 // every subsequent read; the old `continue` arm spun forever at 100% CPU. Both
 // functions must instead surface the error. Each test runs the call on a worker thread and asserts it
@@ -1259,13 +1360,13 @@ fn test_build_mbid_discogs_map_truncated_xz_is_fatal_not_busyloop() {
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = build_mbid_discogs_map_from_file(&path, "artist");
+        let result = artist_discogs_map(&path);
         let _ = tx.send(result.is_err());
     });
 
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(is_err) => assert!(is_err, "truncated xz must yield Err, not Ok"),
-        Err(_) => panic!("build_mbid_discogs_map_from_file busy-looped on a truncated xz stream (never returned)"),
+        Err(_) => panic!("the artist survey busy-looped on a truncated xz stream (never returned)"),
     }
 }
 

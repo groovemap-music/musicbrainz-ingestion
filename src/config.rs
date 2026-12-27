@@ -68,7 +68,7 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     setting("QUEUE_SIZE", "5000", "Internal queue size."),
     setting("PROGRESS_LOG_INTERVAL", "100000", "Records between progress log lines while parsing a dump file (a positive integer)."),
     setting("STATE_SAVE_INTERVAL", "5000", "Records between state-marker checkpoints."),
-    setting("MUSICBRAINZ_MAX_SKIPPED_LINES", "0", "Unparsable lines a dump file may have and still count as extracted."),
+    setting("MUSICBRAINZ_MAX_SKIPPED_LINES", "0", "Dump lines that cannot be published a file may have and still count as extracted."),
     setting(
         "MUSICBRAINZ_MAX_RECORD_DROP_PERCENT",
         "10",

@@ -147,7 +147,7 @@ default and a one-line meaning; a test fails when the source reads one that `--h
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
 | `PROGRESS_LOG_INTERVAL` | `100000` | Records between progress log lines while a dump file is parsed. A positive integer; anything else logs a warning and uses the default. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between state-marker checkpoints. |
-| `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Unparsable dump lines a file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Unparsable lines](docs/extraction.md#unparsable-lines). |
+| `MUSICBRAINZ_MAX_SKIPPED_LINES` | `0` | Dump lines that cannot be published (not valid JSON, not a record, or a record without its name or title) a file may have and still count as extracted. A file with more fails before any of it is published, so it is not announced complete; see [Lines that cannot be published](docs/extraction.md#lines-that-cannot-be-published). |
 | `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT` | `10` | How far, in percent, an entity type's record count may fall below the last completed version's and still be announced. A larger drop, or a type with 0 records, is not announced complete; see [Record-count floor](docs/extraction.md#record-count-floor). |
 | `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` | unset | A dump version whose empty or dropped record counts the operator accepts. It applies to that version only. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, `CRITICAL`. `CRITICAL` behaves like `ERROR`; unknown values fall back to `INFO`. |

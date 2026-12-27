@@ -124,6 +124,39 @@ impl Default for FileProcessingStatus {
     }
 }
 
+/// The limits a dump file's counts were held to: `MUSICBRAINZ_MAX_SKIPPED_LINES` and the record
+/// floor as it applied to the file's entity type. A refusal stands only while all of them, and
+/// the file's bytes, are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLimits {
+    /// `MUSICBRAINZ_MAX_SKIPPED_LINES`.
+    pub max_skipped_lines: u64,
+    /// `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`, as capped.
+    pub max_record_drop_percent: u64,
+    /// The last completed version the count was compared with, if any.
+    pub baseline_version: Option<String>,
+    /// That version's count for the file's entity type, if it had one.
+    pub baseline_count: Option<u64>,
+    /// `MUSICBRAINZ_ACCEPT_RECORD_COUNTS` names the file's version.
+    pub record_counts_accepted: bool,
+}
+
+/// Why a dump file was refused before any of it was published, and what it was judged on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRefusal {
+    /// SHA-256 of the bytes that were judged (the download checksum).
+    pub source_checksum: String,
+    /// The limits they were judged against.
+    pub limits: FileLimits,
+    /// The refusal, as logged and recorded in `processing_phase.errors`.
+    pub reason: String,
+    /// The records and skipped lines the file was found to hold.
+    pub records: u64,
+    pub skipped_lines: u64,
+    pub first_skipped_lines: Vec<u64>,
+    pub refused_at: DateTime<Utc>,
+}
+
 /// Processing phase tracking
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessingPhase {
@@ -139,6 +172,13 @@ pub struct ProcessingPhase {
     pub current_file: Option<String>,
     pub progress_by_file: HashMap<String, FileProcessingStatus>,
     pub errors: Vec<String>,
+    /// Files refused by `MUSICBRAINZ_MAX_SKIPPED_LINES` or the record floor before any of them
+    /// was published, by file name. A later run of the version that finds the same bytes under
+    /// the same limits reports the refusal again without reading or publishing the file. Kept
+    /// apart from `progress_by_file`, which each attempt at a file starts afresh. Defaulted so
+    /// older markers still load.
+    #[serde(default)]
+    pub refusals: HashMap<String, FileRefusal>,
 }
 
 impl Default for ProcessingPhase {
@@ -154,6 +194,7 @@ impl Default for ProcessingPhase {
             current_file: None,
             progress_by_file: HashMap::new(),
             errors: Vec::new(),
+            refusals: HashMap::new(),
         }
     }
 }
@@ -597,6 +638,43 @@ impl StateMarker {
         }
     }
 
+    /// Remember that `filename` was refused, before any of it was published. Nothing is kept
+    /// when its bytes have no recorded checksum: the refusal could not be tied to them.
+    ///
+    /// `records`, `skipped_lines` and `first_skipped_lines` are what the file was found to hold.
+    pub fn remember_refusal(
+        &mut self,
+        filename: &str,
+        limits: FileLimits,
+        reason: String,
+        records: u64,
+        skipped_lines: u64,
+        first_skipped_lines: &[u64],
+    ) {
+        let Some(source_checksum) = self.recorded_checksum(filename).map(str::to_string) else {
+            return;
+        };
+        let refusal = FileRefusal {
+            source_checksum,
+            limits,
+            reason,
+            records,
+            skipped_lines,
+            first_skipped_lines: first_skipped_lines.to_vec(),
+            refused_at: Utc::now(),
+        };
+        self.processing_phase.refusals.insert(filename.to_string(), refusal);
+    }
+
+    /// The refusal of `filename` that still stands: the one judged on the bytes its download
+    /// checksum names now, under `limits`. `None` once either has changed, so the file is read
+    /// and judged again.
+    pub fn standing_refusal(&self, filename: &str, limits: &FileLimits) -> Option<&FileRefusal> {
+        let refusal = self.processing_phase.refusals.get(filename)?;
+        let same_bytes = self.recorded_checksum(filename) == Some(refusal.source_checksum.as_str());
+        (same_bytes && refusal.limits == *limits).then_some(refusal)
+    }
+
     /// Mark a file processing as completed
     pub fn complete_file_processing(&mut self, filename: &str, records: u64) {
         if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
@@ -606,6 +684,7 @@ impl StateMarker {
             // messages_published is left as the publisher recorded it: only confirmed
             // messages count, so it is never filled in from the record count.
         }
+        self.processing_phase.refusals.remove(filename);
 
         self.processing_phase.files_processed += 1;
         self.sync_phase_totals();
