@@ -254,6 +254,14 @@ row or node per MBID and skip a record whose content has not changed (brainztabl
 by MBID; brainzgraphinator merges by id and counts records in a ledger keyed by id), and they
 treat every completion event as a possible duplicate, so a repeated record changes nothing.
 
+**A batch is sent whole, then confirmed together.** The producer writes every message of a batch
+to the broker before it waits for any confirm, so a batch costs one round trip instead of one per
+message. The confirms are then collected one by one. Each message is confirmed or not on its own: a
+message the broker nacks, returns as unroutable or does not confirm in time is published again,
+and the messages the broker did confirm are counted and not sent twice. Because of that, the
+messages of a batch that are published again can reach a consumer after later messages of the
+same batch; consumers key records by id, so the order inside a batch does not matter.
+
 **A broker outage of a few minutes is waited out.** A lost connection, a closed channel, a
 nack or a confirm that does not come back in time no longer fails the file. The messages of the
 batch the broker did not confirm are published again, in order, once it takes messages again,
@@ -275,6 +283,27 @@ the broker returns as unroutable (no queue bound) is not waited out: it fails th
 `scripts/broker_outage_smoke.py` checks all of this against a real RabbitMQ in a throwaway
 container: it restarts the broker part-way through a file, stops the producer with one SIGTERM
 part-way through a file and starts it again, and keeps the broker down for longer than the limit.
+
+## Queue bindings are checked before the download
+
+AMQP cannot list bindings, and any probe message would reach the consumers, so before it downloads
+anything the producer reads each exchange's bindings from the broker's management API
+(`GET /api/exchanges/<vhost>/<exchange>/bindings/source` on `RABBITMQ_MANAGEMENT_PORT`, with the
+broker credentials, which needs the `management` tag; the bindings are still answered when the
+management metrics collector is off, as the deployment has it). An exchange with no bound queue is
+waited for, up to `RABBITMQ_BINDING_WAIT_SECS` (300 by default), because on a first start of the
+whole stack the consumers may bind their queues seconds or minutes after the producer connects. The
+wait is logged as a warning naming the exchanges, at most every 30 seconds. Past it, the run fails
+before the download, naming the exchange and the consumer service that binds it, and is
+[retried](#failed-runs-and-retries) like any failed run.
+
+Only the exchanges the run is expected to publish to are checked: all of them on a first run or a
+forced run, the unfinished types when the newest local version was left part-way, and none when
+that version is complete (the run will most likely publish nothing). A newer dump version, found
+only by the download, is not known yet. When the management API cannot be read (a refused login or
+a user without the `management` tag, an unreachable port, no management plugin) one warning says the
+check was skipped and why, and the `mandatory` flag on every publish stays the backstop: a missing
+binding then shows after the download, as the first message returned as unroutable.
 
 ## Checked before publishing
 

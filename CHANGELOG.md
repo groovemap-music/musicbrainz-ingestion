@@ -11,6 +11,19 @@ This corrects the v0.6.0 note that "a consumer that ignores unknown fields needs
 
 `just contract-check` now fails when a closed event gains, loses or changes a property without a recorded version decision.
 
+#### Behaviour changes
+
+- **A setting that cannot be parsed stops startup.** Before, `PERIODIC_CHECK_DAYS`, `BATCH_SIZE`, `QUEUE_SIZE`, `STATE_SAVE_INTERVAL`, `MUSICBRAINZ_MAX_SKIPPED_LINES`, `MUSICBRAINZ_MAX_RECORD_DROP_PERCENT`, `HEALTH_PORT` and `HEALTH_BIND` used their defaults when the value was not a number or an address (`BATCH_SIZE=1k`, `HEALTH_PORT=80000`, `HEALTH_BIND=all`), and `PROGRESS_LOG_INTERVAL` warned and used its default. Now the service logs `❌ Configuration error: <NAME> is not a valid value, got Some("<value>")` and exits with status 1, naming the setting and the value, before anything is downloaded. Unset or blank still means the default. A `PROGRESS_LOG_INTERVAL` of `0` also stops startup. This corrects the README's "Unparsable numbers fall back to the default". Check your environment before you upgrade: a value that was silently ignored now stops the service, and a restart policy keeps restarting it until it is fixed.
+- **A control port that is taken stops startup.** The service exits with status 1 and `Cannot bind the control server to <address>: Address already in use`, instead of running a whole extraction with no `/health` and no `/trigger`.
+- **A missing queue binding is found before the download.** When the broker's management API can be read, the run waits up to `RABBITMQ_BINDING_WAIT_SECS` (300) for a queue to be bound to each exchange it will publish to, then fails before downloading anything, naming the exchange. New settings: `RABBITMQ_MANAGEMENT_PORT` (15672) and `RABBITMQ_BINDING_WAIT_SECS`. The broker user needs the `management` tag; without it, or with no management API, one warning says the check was skipped and the `mandatory` check at the first publish stays. The deployment's `.env` or compose file needs no change when the producer reaches the broker's port 15672 on `RABBITMQ_HOST`.
+- **`/health` gives the reason for a failure before processing.** A broker that cannot be reached, a failed download or an index with no usable version now appears in `errors` and `error_count`, where it was only in the log. URL credentials are removed from every recorded error.
+
+#### Other changes
+
+- **A batch is confirmed together, not message by message.** Measured on a release build against a local RabbitMQ 4.4.2 in a container: about 1,200 messages a second before, 23,000 (batches of 100) to 29,000 (batches of 1,000) after, with the test publishing to a bound queue. A broker farther away gains more. Messages of a batch can reach consumers in a different order inside the batch when some are published again. No record is lost or sent twice for a message the broker confirmed.
+- `--help` shows the real default of `ENVIRONMENT` (`development`); a connection failure is no longer printed twice; `/metrics` `completed_files` counts the files an earlier run completed when a run resumes.
+- **The console's extraction button (v0.6.0 note).** It works with catalog-api v0.20.0 or later, which sends the trigger token (`EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN`), as checked in catalog-api's v0.20.0 changelog. The operations console reaches the producer only through catalog-api, so it needs no change of its own.
+
 ## v0.6.1 (2026-12-26)
 
 ### Release notes

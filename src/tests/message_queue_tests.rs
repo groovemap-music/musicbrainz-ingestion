@@ -9,6 +9,7 @@ fn test_exchange_names_default_prefix() {
         url: String::new(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
+        binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
     };
     assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-musicbrainz-artists");
     assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-musicbrainz-labels");
@@ -25,6 +26,7 @@ fn test_exchange_names_custom_prefix() {
         url: String::new(),
         max_retries: 1,
         exchange_prefix: "groovemap-musicbrainz".to_string(),
+        binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
     };
     assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-musicbrainz-artists");
     assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-musicbrainz-labels");
@@ -284,6 +286,7 @@ async fn test_get_channel_with_no_channel_triggers_reconnect() {
         url: "amqp://localhost:59999".to_string(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
+        binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
     };
 
     let result = mq.get_channel().await;
@@ -304,6 +307,7 @@ async fn test_close_with_no_channel_or_connection_is_ok() {
         url: String::new(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
+        binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
     };
 
     let result = mq.close().await;
@@ -487,37 +491,125 @@ fn data_message(id: &str) -> DataMessage {
     DataMessage { id: id.to_string(), sha256: "0".repeat(64), data: serde_json::json!({"id": id}), dump_version: "20260101".to_string() }
 }
 
-/// A batch is confirmed one message at a time. A nack (or any failed confirm) stops the batch
-/// there, and the error carries the number confirmed before it: the nacked message and the
-/// ones after it are not published.
+/// Every message of a batch is sent before any confirm is awaited, and the confirms are
+/// collected together. A nack in the middle costs only that message: the ones after it were
+/// already sent and are confirmed, so they are counted and not sent again, and the nacked one
+/// comes back to be published again.
 #[tokio::test]
-async fn test_publish_each_counts_only_messages_confirmed_before_a_nack() {
-    let sent = std::sync::Mutex::new(0usize);
-    let messages = (0..5).map(|n| data_message(&format!("m{n}"))).collect();
+async fn test_publish_pipelined_gives_back_only_the_message_the_broker_nacked() {
+    let sent = std::sync::Mutex::new(Vec::<usize>::new());
+    let confirmed_before_last_send = std::sync::Mutex::new(false);
+    let messages: Vec<DataMessage> = (0..5).map(|n| data_message(&format!("m{n}"))).collect();
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let awaited = std::sync::atomic::AtomicUsize::new(0);
 
-    let error = publish_each(messages, |_payload| {
-        let attempt = {
-            let mut sent = sent.lock().unwrap();
-            *sent += 1;
-            *sent
-        };
+    let error = publish_pipelined(messages, |_payload| {
+        let n = started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sent.lock().unwrap().push(n);
+        if n == 4 && awaited.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            *confirmed_before_last_send.lock().unwrap() = true;
+        }
+        let awaited = &awaited;
         async move {
-            if attempt == 3 {
-                check_confirmation("groovemap-musicbrainz-releases", false, None)
+            Ok(async move {
+                awaited.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 2 {
+                    check_confirmation("groovemap-musicbrainz-releases", false, None)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(*sent.lock().unwrap(), [0, 1, 2, 3, 4], "every message is sent");
+    assert!(!*confirmed_before_last_send.lock().unwrap(), "no confirm is awaited before the last message is sent");
+    assert_eq!(error.confirmed, 4);
+    assert!(format!("{error:#}").contains("not acknowledged"), "{error:#}");
+    let unsent: Vec<&str> = error.unsent.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(unsent, ["m2"], "only the nacked message comes back, to be published again");
+    assert!(error.is_transient(), "a nack can clear up once the broker recovers");
+}
+
+/// A confirm lost in the middle (the broker dropped the connection) loses nothing: every message
+/// is either counted as confirmed or given back, in the order of the batch, never both.
+#[tokio::test]
+async fn test_publish_pipelined_loses_no_message_when_confirms_fail_in_the_middle() {
+    let messages: Vec<DataMessage> = (0..10).map(|n| data_message(&format!("m{n}"))).collect();
+    let mut n = 0usize;
+    let error = publish_pipelined(messages, |_payload| {
+        let i = n;
+        n += 1;
+        async move {
+            Ok(async move {
+                match i {
+                    3 => Err(anyhow::anyhow!("Timed out after 30s waiting for publisher confirm")),
+                    6 | 7 => check_confirmation("groovemap-musicbrainz-releases", false, None),
+                    _ => Ok(()),
+                }
+            })
+        }
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.confirmed, 7);
+    let unsent: Vec<&str> = error.unsent.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(unsent, ["m3", "m6", "m7"]);
+    assert_eq!(error.confirmed as usize + error.unsent.len(), 10);
+}
+
+/// When a send itself fails (the connection is gone) nothing after it is sent. The confirms of the
+/// messages sent before it are still collected.
+#[tokio::test]
+async fn test_publish_pipelined_stops_sending_at_a_failed_send() {
+    let messages: Vec<DataMessage> = (0..5).map(|n| data_message(&format!("m{n}"))).collect();
+    let mut n = 0usize;
+    let error = publish_pipelined(messages, |_payload| {
+        let i = n;
+        n += 1;
+        async move {
+            if i == 3 {
+                Err(anyhow::anyhow!("Failed to publish message: connection closed"))
             } else {
-                Ok(())
+                Ok(async { Ok(()) })
             }
         }
     })
     .await
     .unwrap_err();
 
-    assert_eq!(error.confirmed, 2);
-    assert_eq!(*sent.lock().unwrap(), 3, "nothing is sent after the nacked message");
-    assert!(format!("{error:#}").contains("not acknowledged"), "{error:#}");
+    assert_eq!(n, 4, "nothing is sent after the failed send");
+    assert_eq!(error.confirmed, 3);
     let unsent: Vec<&str> = error.unsent.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(unsent, ["m2", "m3", "m4"], "the nacked message and every one after it come back, in order, to be published again");
-    assert!(error.is_transient(), "a nack can clear up once the broker recovers");
+    assert_eq!(unsent, ["m3", "m4"]);
+}
+
+/// A message returned as unroutable decides the batch's cause, even when a nack came first: it is
+/// the one failure that publishing again cannot clear.
+#[tokio::test]
+async fn test_publish_pipelined_reports_an_unroutable_message_over_a_nack() {
+    let messages: Vec<DataMessage> = (0..3).map(|n| data_message(&format!("m{n}"))).collect();
+    let mut n = 0usize;
+    let error = publish_pipelined(messages, |_payload| {
+        let i = n;
+        n += 1;
+        async move {
+            Ok(async move {
+                match i {
+                    0 => check_confirmation("groovemap-musicbrainz-artists", false, None),
+                    1 => check_confirmation("groovemap-musicbrainz-artists", true, Some((312, "NO_ROUTE".to_string()))),
+                    _ => Ok(()),
+                }
+            })
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(!error.is_transient());
+    assert_eq!(error.confirmed, 1);
 }
 
 /// Only a message returned as unroutable is not worth publishing again: a lost connection, a nack
@@ -535,7 +627,127 @@ fn test_is_transient_is_false_only_for_an_unroutable_message() {
 }
 
 #[tokio::test]
-async fn test_publish_each_confirms_a_whole_batch() {
+async fn test_publish_pipelined_confirms_a_whole_batch() {
     let messages = (0..3).map(|n| data_message(&format!("m{n}"))).collect();
-    assert!(publish_each(messages, |_payload| async { Ok(()) }).await.is_ok());
+    assert!(publish_pipelined(messages, |_payload| async { Ok(async { Ok(()) }) }).await.is_ok());
+}
+
+fn queue_at(url: String) -> MessageQueue {
+    MessageQueue {
+        connection: Arc::new(RwLock::new(None)),
+        channel: Arc::new(RwLock::new(None)),
+        reconnect_mutex: tokio::sync::Mutex::new(()),
+        url,
+        max_retries: 1,
+        exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
+        binding_check_skipped: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
+/// The bindings are read from the management API with the connection's own credentials, for the
+/// connection's vhost, URL-encoded; an exchange with no binding is `NoQueueBound`, one with a
+/// binding passes.
+#[tokio::test]
+async fn test_check_bindings_reads_the_management_api() {
+    let mut server = mockito::Server::new_async().await;
+    let port = server.socket_address().port();
+    let mq = queue_at("amqp://us%40er:p%2Fw@127.0.0.1:5672/my%2Fvhost".to_string());
+    let path = "/api/exchanges/my%2Fvhost/groovemap-musicbrainz-artists/bindings/source";
+    let unbound = server
+        .mock("GET", path)
+        .match_header("authorization", mockito::Matcher::Regex("^Basic ".into()))
+        .with_status(200)
+        .with_body("[]")
+        .create_async()
+        .await;
+
+    let err = mq.check_bindings(DataType::Artists, port).await.unwrap_err();
+    assert!(err.is::<NoQueueBound>() && !is_transient(&err), "{err:#}");
+    unbound.assert_async().await;
+
+    let bound = server
+        .mock("GET", path)
+        .with_status(200)
+        .with_body(r#"[{"destination":"q","destination_type":"queue"}]"#)
+        .create_async()
+        .await;
+    // mockito answers with the most recently created matching mock.
+    mq.check_bindings(DataType::Artists, port).await.expect("a bound exchange passes");
+    bound.assert_async().await;
+}
+
+/// A refused login, a user without the management tag, a missing plugin and a silent port each skip
+/// the check, once, instead of failing the run or waiting.
+#[tokio::test]
+async fn test_check_bindings_is_skipped_when_the_api_cannot_be_read() {
+    let mut server = mockito::Server::new_async().await;
+    let port = server.socket_address().port();
+    for status in [401, 403, 404, 500] {
+        server.reset();
+        server.mock("GET", mockito::Matcher::Any).with_status(status).create_async().await;
+        let mq = queue_at("amqp://u:p@127.0.0.1:5672".to_string());
+        mq.check_bindings(DataType::Labels, port).await.unwrap_or_else(|e| panic!("HTTP {status}: {e:#}"));
+        assert!(mq.binding_check_skipped.load(std::sync::atomic::Ordering::SeqCst), "HTTP {status}");
+    }
+
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mq = queue_at("amqp://u:p@127.0.0.1:5672".to_string());
+    let reason = mq.exchange_bindings("x", closed).await.unwrap_err();
+    assert!(reason.contains("unreachable") && !reason.contains("u:p"), "{reason}");
+    let refused = {
+        server.reset();
+        server.mock("GET", mockito::Matcher::Any).with_status(403).create_async().await;
+        mq.exchange_bindings("x", port).await.unwrap_err()
+    };
+    assert!(refused.contains("management") && !refused.contains("u:p"), "{refused}");
+}
+
+/// Publish rate of one batch size against a real broker, one confirm per message (the previous
+/// behaviour) and the whole batch confirmed together. Not part of `just check`; run it with
+/// `BENCH_AMQP_URL=amqp://user:pass@127.0.0.1:5672 cargo test --release bench_batch_confirm_rate -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "needs a broker: set BENCH_AMQP_URL"]
+async fn bench_batch_confirm_rate() {
+    let Ok(url) = std::env::var("BENCH_AMQP_URL") else { return };
+    let mq = MessageQueue::new(&url, 1, "bench-confirm").await.unwrap();
+    mq.setup_exchange(DataType::Artists).await.unwrap();
+    let channel = mq.get_channel().await.unwrap();
+    channel
+        .queue_declare("bench-confirm-q".into(), QueueDeclareOptions { durable: true, ..Default::default() }, FieldTable::default())
+        .await
+        .unwrap();
+    channel
+        .queue_bind("bench-confirm-q".into(), "bench-confirm-artists".into(), "".into(), QueueBindOptions::default(), FieldTable::default())
+        .await
+        .unwrap();
+
+    let batch_size: usize = std::env::var("BENCH_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let batches = 100;
+    let make = |n: usize| (0..batch_size).map(|i| data_message(&format!("m{n}-{i}"))).collect::<Vec<_>>();
+
+    let started = std::time::Instant::now();
+    for n in 0..batches {
+        for message in make(n) {
+            let payload = serde_json::to_vec(&Message::Data(message)).unwrap();
+            mq.publish_payload(&channel, "bench-confirm-artists", &payload).await.unwrap();
+        }
+    }
+    let one_by_one = started.elapsed();
+
+    let started = std::time::Instant::now();
+    for n in 0..batches {
+        mq.publish_batch(make(n), DataType::Artists).await.unwrap();
+    }
+    let pipelined = started.elapsed();
+
+    let total = (batches * batch_size) as f64;
+    println!(
+        "batch size {batch_size}: one confirm per message {:.0} msg/s, batch confirmed together {:.0} msg/s",
+        total / one_by_one.as_secs_f64(),
+        total / pipelined.as_secs_f64()
+    );
+    channel.queue_delete("bench-confirm-q".into(), QueueDeleteOptions::default()).await.unwrap();
 }

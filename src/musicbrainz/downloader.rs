@@ -21,7 +21,7 @@ const MB_FILE_PATTERNS: &[(DataType, &[&str])] = &[
 ];
 
 /// Entity name used for fuzzy matching when none of the exact patterns hit.
-fn entity_keyword(dt: DataType) -> &'static str {
+pub(crate) fn entity_keyword(dt: DataType) -> &'static str {
     match dt {
         DataType::Artists => "artist",
         DataType::Labels => "label",

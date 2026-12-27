@@ -21,6 +21,10 @@ pub const DEFAULT_KEEP_VERSIONS: usize = 1;
 /// resource alarm.
 pub const DEFAULT_BROKER_OUTAGE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
+/// The default of `RABBITMQ_BINDING_WAIT_SECS`: long enough for a stack that starts the producer
+/// before its consumers to bring them up.
+pub const DEFAULT_BINDING_WAIT: Duration = Duration::from_secs(300);
+
 /// How long the service waits before retrying a run that failed, by consecutive failure: minutes
 /// at first, which outlasts a broker restart or a confirm timeout, then hours, for a longer
 /// outage. Every failure after the last keeps the last delay.
@@ -50,6 +54,16 @@ const fn setting(name: &'static str, default: &'static str, help: &'static str) 
 pub const ENV_SETTINGS: &[EnvSetting] = &[
     setting("RABBITMQ_HOST", "rabbitmq", "Broker host."),
     setting("RABBITMQ_PORT", "5672", "Broker port."),
+    setting(
+        "RABBITMQ_MANAGEMENT_PORT",
+        "15672",
+        "Port of the broker's management API, which the producer asks, before it downloads anything, whether a queue is bound to each exchange. If the API cannot be reached or read, the check is skipped.",
+    ),
+    setting(
+        "RABBITMQ_BINDING_WAIT_SECS",
+        "300",
+        "Seconds a run waits, before it downloads, for a queue to be bound to each exchange it will publish to, so a first start of the whole stack can bring its consumers up after the producer. A whole number; 0 checks once.",
+    ),
     setting("RABBITMQ_USERNAME", "groovemap", "Broker user. RABBITMQ_USERNAME_FILE reads it from a file."),
     setting("RABBITMQ_PASSWORD", "groovemap", "Broker password. RABBITMQ_PASSWORD_FILE reads it from a file."),
     setting(
@@ -92,7 +106,7 @@ pub const ENV_SETTINGS: &[EnvSetting] = &[
     ),
     setting("LOG_LEVEL", "INFO", "DEBUG, INFO, WARNING (or WARN), ERROR or CRITICAL, case-insensitive."),
     setting("FAILURE_COOLDOWN_SECS", "600", "Seconds to sleep before exiting after a failed run; 0 disables."),
-    setting("ENVIRONMENT", "unset", "Value of the `environment` field of every log line."),
+    setting("ENVIRONMENT", "development", "Value of the `environment` field of every log line."),
     setting("OTEL_EXPORTER_OTLP_ENDPOINT", "unset", "Collector base URL; unset disables metrics and traces."),
     setting("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "unset", "Per-signal override of the metrics endpoint."),
     setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "unset", "Per-signal override of the traces endpoint."),
@@ -118,6 +132,11 @@ pub fn env_help() -> String {
 pub struct ExtractorConfig {
     pub amqp_connection: String,
     pub periodic_check_days: u64,
+    /// Port of the broker's management API (`RABBITMQ_MANAGEMENT_PORT`), asked for the bindings.
+    pub rabbitmq_management_port: u16,
+    /// How long a run waits for each exchange it publishes to to get a bound queue
+    /// (`RABBITMQ_BINDING_WAIT_SECS`) before it fails, still before the download.
+    pub binding_wait: Duration,
     pub health_port: u16,
     /// The address the control server listens on (`HEALTH_BIND`, default loopback). The image
     /// sets `0.0.0.0` so a published port reaches it; publish that port on loopback or behind a
@@ -167,17 +186,11 @@ pub struct ExtractorConfig {
 /// Records between progress log lines while a dump file is parsed.
 pub const DEFAULT_PROGRESS_LOG_INTERVAL: usize = 100_000;
 
-/// Resolve `PROGRESS_LOG_INTERVAL`: a positive integer, else the default with a warning.
-pub(crate) fn resolve_progress_log_interval(value: Option<&str>) -> usize {
-    match value.map(str::trim) {
-        None | Some("") => DEFAULT_PROGRESS_LOG_INTERVAL,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                warn!("⚠️ PROGRESS_LOG_INTERVAL={v:?} is not a positive integer; using {DEFAULT_PROGRESS_LOG_INTERVAL}");
-                DEFAULT_PROGRESS_LOG_INTERVAL
-            }
-        },
+/// Resolve `PROGRESS_LOG_INTERVAL`: unset or blank is the default, anything else a positive integer.
+pub(crate) fn resolve_progress_log_interval(value: Option<&str>) -> Result<usize> {
+    match parse_setting::<usize>("PROGRESS_LOG_INTERVAL", value, DEFAULT_PROGRESS_LOG_INTERVAL)? {
+        0 => anyhow::bail!("PROGRESS_LOG_INTERVAL must be a whole number of 1 or more, got {value:?}"),
+        n => Ok(n),
     }
 }
 
@@ -186,6 +199,8 @@ impl Default for ExtractorConfig {
         Self {
             amqp_connection: build_amqp_url("groovemap", "groovemap", "localhost", "5672"),
             periodic_check_days: 15,
+            rabbitmq_management_port: 15672,
+            binding_wait: DEFAULT_BINDING_WAIT,
             health_port: 8000,
             health_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             trigger_token: None,
@@ -247,6 +262,17 @@ pub fn with_single_trailing_slash(raw: &str) -> String {
     format!("{}/", raw.trim().trim_end_matches('/'))
 }
 
+/// Parse one setting. Unset or blank gives `default`; anything else must parse as `T`, or startup
+/// stops with the setting's name and the value as it was set. A typo is never read as the default.
+pub(crate) fn parse_setting<T: std::str::FromStr>(name: &str, raw: Option<&str>, default: T) -> Result<T> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(default) };
+    value.parse::<T>().map_err(|_| anyhow::anyhow!("{name} is not a valid value, got {raw:?}"))
+}
+
+fn env_setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
+    parse_setting(name, std::env::var(name).ok().as_deref(), default)
+}
+
 /// Parse `MUSICBRAINZ_KEEP_VERSIONS`. Unset or blank gives the default of 1. Anything else must be
 /// a whole number of 1 or more: a typo such as `3x` or `0` is an error, not a silent fallback,
 /// because the setting decides what gets deleted. Startup stops before any dump is touched.
@@ -300,9 +326,11 @@ impl ExtractorConfig {
         let password = read_secret("RABBITMQ_PASSWORD", "groovemap")?;
         let host = std::env::var("RABBITMQ_HOST").unwrap_or_else(|_| "rabbitmq".to_string());
         let port = std::env::var("RABBITMQ_PORT").unwrap_or_else(|_| "5672".to_string());
+        let rabbitmq_management_port = env_setting::<u16>("RABBITMQ_MANAGEMENT_PORT", 15672)?;
+        let binding_wait = Duration::from_secs(env_setting::<u64>("RABBITMQ_BINDING_WAIT_SECS", DEFAULT_BINDING_WAIT.as_secs())?);
         let amqp_connection = build_amqp_url(&user, &password, &host, &port);
 
-        let periodic_check_days = std::env::var("PERIODIC_CHECK_DAYS").unwrap_or_else(|_| "15".to_string()).parse::<u64>().unwrap_or(15).max(1);
+        let periodic_check_days = env_setting::<u64>("PERIODIC_CHECK_DAYS", 15)?.max(1);
 
         // MAX_WORKERS was parsed but never used: the extractor handles one file at a time, each
         // through a fixed parser -> batcher -> publisher pipeline, so there is nothing to bound.
@@ -310,7 +338,7 @@ impl ExtractorConfig {
             warn!("⚠️ MAX_WORKERS is set but is no longer a setting; it is ignored. Remove it from the environment.");
         }
 
-        let batch_size = std::env::var("BATCH_SIZE").unwrap_or_else(|_| "100".to_string()).parse::<usize>().unwrap_or(100).max(1);
+        let batch_size = env_setting::<usize>("BATCH_SIZE", 100)?.max(1);
 
         let musicbrainz_root = PathBuf::from(std::env::var("MUSICBRAINZ_ROOT").unwrap_or_else(|_| "/musicbrainz-data".to_string()));
 
@@ -320,34 +348,25 @@ impl ExtractorConfig {
         // the first download. Every dump URL is then joined onto this one base.
         let musicbrainz_dump_url = parse_dump_base_url(&std::env::var("MUSICBRAINZ_DUMP_URL").unwrap_or_else(|_| DEFAULT_DUMP_URL.to_string()))?;
 
-        // Like the other numbers, an unparsable value falls back to the default. Here that is
-        // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
-        let max_skipped_lines = std::env::var("MUSICBRAINZ_MAX_SKIPPED_LINES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-
-        // An unparsable value falls back to the default rather than to "no limit".
-        let max_record_drop_percent = std::env::var("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_MAX_RECORD_DROP_PERCENT)
-            .min(100);
+        // An unparsable value stops startup: both settings decide whether records may be lost.
+        let max_skipped_lines = env_setting::<u64>("MUSICBRAINZ_MAX_SKIPPED_LINES", 0)?;
+        let max_record_drop_percent = env_setting::<u64>("MUSICBRAINZ_MAX_RECORD_DROP_PERCENT", DEFAULT_MAX_RECORD_DROP_PERCENT)?.min(100);
         let accept_record_counts_for = std::env::var("MUSICBRAINZ_ACCEPT_RECORD_COUNTS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
 
         let keep_versions = parse_keep_versions(std::env::var("MUSICBRAINZ_KEEP_VERSIONS").ok().as_deref())?;
         let broker_outage_limit = parse_broker_outage_limit(std::env::var("RABBITMQ_OUTAGE_LIMIT_SECS").ok().as_deref())?;
 
-        let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
-        // An unparsable address falls back to loopback, the safe choice, not to every interface.
-        let health_bind = std::env::var("HEALTH_BIND")
-            .ok()
-            .and_then(|v| v.trim().parse::<IpAddr>().ok())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let health_port = env_setting::<u16>("HEALTH_PORT", 8000)?;
+        let health_bind = env_setting::<IpAddr>("HEALTH_BIND", IpAddr::V4(Ipv4Addr::LOCALHOST))?;
         let trigger_token = Some(read_secret("TRIGGER_TOKEN", "")?).filter(|t| !t.is_empty());
-        let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
-        let progress_log_interval = resolve_progress_log_interval(std::env::var("PROGRESS_LOG_INTERVAL").ok().as_deref());
-        let state_save_interval = std::env::var("STATE_SAVE_INTERVAL").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
+        let queue_size = env_setting::<usize>("QUEUE_SIZE", 5000)?.max(1);
+        let progress_log_interval = resolve_progress_log_interval(std::env::var("PROGRESS_LOG_INTERVAL").ok().as_deref())?;
+        let state_save_interval = env_setting::<usize>("STATE_SAVE_INTERVAL", 5000)?.max(1);
 
         Ok(Self {
             amqp_connection,
+            rabbitmq_management_port,
+            binding_wait,
             periodic_check_days,
             health_port,
             health_bind,

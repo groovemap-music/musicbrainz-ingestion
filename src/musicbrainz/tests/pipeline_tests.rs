@@ -90,6 +90,9 @@ struct Faults {
     /// The broker goes down once it has accepted this many messages of this type, and fails
     /// this many publish attempts after that (a lost connection) before it is back.
     outage: Option<(DataType, usize, u32)>,
+    /// No queue is bound to this type's exchange for this many checks, then one is (a consumer
+    /// that starts late); `u32::MAX` is never.
+    unbound_for_checks: Option<(DataType, u32)>,
 }
 
 /// A publisher that records what would have reached the broker instead of talking to one.
@@ -106,6 +109,8 @@ struct RecordingPublisher {
     status_while_publishing: Mutex<Vec<ExtractionStatus>>,
     /// Publish attempts the [`Faults::outage`] has failed so far.
     outage_failures: Mutex<u32>,
+    /// Every binding check made, in order.
+    binding_checks: Mutex<Vec<DataType>>,
 }
 
 impl RecordingPublisher {
@@ -161,6 +166,18 @@ impl MessagePublisher for RecordingPublisher {
         }
         self.event(Event::SetupExchange(data_type));
         Ok(())
+    }
+
+    async fn check_bindings(&self, data_type: DataType, _management_port: u16) -> Result<()> {
+        let mut checks = self.binding_checks.lock().unwrap();
+        let made = checks.iter().filter(|t| **t == data_type).count() as u32;
+        checks.push(data_type);
+        match self.faults.unbound_for_checks {
+            Some((unbound, until)) if unbound == data_type && made < until => {
+                Err(crate::message_queue::NoQueueBound { exchange: format!("groovemap-musicbrainz-{data_type}") }.into())
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn publish(&self, _message: Message, _data_type: DataType) -> Result<()> {
@@ -409,6 +426,8 @@ struct Harness {
     /// How long a broker failure is waited out. 0 unless a test is about outages, so every other
     /// test sees a broker failure fail its file at once.
     broker_outage_limit: Duration,
+    /// How long a missing queue binding is waited for; short unless a test is about it.
+    binding_wait: Duration,
 }
 
 /// What one call to `process_musicbrainz_data` returned and left behind in the shared state.
@@ -438,6 +457,7 @@ impl Harness {
             accept_record_counts_for: None,
             retry_delays: None,
             broker_outage_limit: Duration::ZERO,
+            binding_wait: Duration::from_millis(100),
         }
     }
 
@@ -451,6 +471,7 @@ impl Harness {
             batch_size: 2,
             retry_delays: self.retry_delays.clone().unwrap_or_else(|| ExtractorConfig::default().retry_delays),
             broker_outage_limit: self.broker_outage_limit,
+            binding_wait: self.binding_wait,
             ..ExtractorConfig::default()
         })
     }
@@ -1647,6 +1668,103 @@ async fn test_unreachable_broker_fails_before_any_download() {
     assert!(chain.contains("Failed to establish AMQP connection"), "cause must be kept: {chain}");
     assert_eq!(harness.hits("/"), 0, "the dump server must not be contacted");
     assert_eq!(std::fs::read_dir(harness.root.path()).unwrap().count(), 0, "nothing may be downloaded");
+}
+
+/// A run that fails before it processes any file (here: the broker cannot be reached) leaves its
+/// reason on `/health`: the error count and the message, not an empty list under "unhealthy".
+#[tokio::test]
+async fn test_a_failure_before_processing_is_recorded_for_health() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(2), &[]).await;
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let trigger = Arc::new(tokio::sync::Mutex::new(None));
+
+    let result =
+        run_musicbrainz_loop(harness.config(), state.clone(), CancellationToken::new(), false, Arc::new(UnreachableBrokerFactory), trigger).await;
+
+    assert!(result.is_err());
+    let state = state.read().await;
+    assert_eq!(state.extraction_status, ExtractionStatus::Failed);
+    assert_eq!(state.error_count, 1);
+    assert!(state.recent_errors[0].contains("Failed to connect to message queue"), "{:?}", state.recent_errors);
+}
+
+/// A resumed run reports the files the earlier run completed as completed (`/metrics`
+/// `completed_files`), not only the ones it finishes itself.
+#[tokio::test]
+async fn test_a_resumed_run_counts_the_files_completed_before_the_stop() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let first = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
+    assert!(!harness.run(&first).await.succeeded());
+
+    let second = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
+    let run = harness.run(&second).await;
+
+    assert!(!run.succeeded());
+    let state = run.state.read().await;
+    assert_eq!(state.completed_files, completed_files(&["artist", "label", "release-group"]));
+}
+
+/// A consumer that binds its queue a little after the producer connects (a first start of the
+/// whole stack) does not fail the run: the check waits and the run goes on to download and publish.
+#[tokio::test]
+async fn test_a_queue_bound_late_does_not_fail_the_run() {
+    let mut harness = Harness::new().await;
+    harness.binding_wait = Duration::from_secs(5);
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { unbound_for_checks: Some((DataType::Releases, 3)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded(), "{:?}", run.result);
+    let checks = publisher.binding_checks.lock().unwrap().iter().filter(|t| **t == DataType::Releases).count();
+    assert_eq!(checks, 4, "polled until bound");
+    assert_eq!(publisher.extraction_completes().len(), 1);
+}
+
+/// A queue that is never bound fails the run after the bounded wait, naming the exchange, and
+/// before anything is downloaded.
+#[tokio::test]
+async fn test_a_queue_that_is_never_bound_fails_before_the_download() {
+    let mut harness = Harness::new().await;
+    harness.binding_wait = Duration::from_millis(200);
+    harness.serve(&clean_dump(2), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { unbound_for_checks: Some((DataType::Labels, u32::MAX)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    let message = format!("{:#}", run.result.unwrap_err());
+    assert!(message.contains("No queue is bound") && message.contains("labels") && message.contains("brainztableinator"), "{message}");
+    assert_eq!(harness.hits("/"), 0, "the dump server must not be contacted");
+    assert!(publisher.binding_checks.lock().unwrap().len() > 4, "it waited, polling");
+    assert_eq!(publisher.published_count(), 0);
+    assert_eq!(publisher.events().last(), Some(&Event::Close));
+}
+
+/// Types the run will not publish do not hold it up: after a failed run that completed the first
+/// three files, only the release exchange is checked.
+#[tokio::test]
+async fn test_only_exchanges_still_to_be_published_are_checked() {
+    let mut harness = Harness::new().await;
+    harness.serve(&clean_dump(5), &[]).await;
+    let first = RecordingPublisher::failing(Faults { stop_confirming: Some((DataType::Releases, 2)), ..Faults::default() });
+    assert!(!harness.run(&first).await.succeeded());
+    assert_eq!(first.binding_checks.lock().unwrap().len(), 4, "a first run checks every exchange");
+
+    let second = RecordingPublisher::healthy();
+    assert!(harness.run(&second).await.succeeded());
+    assert_eq!(*second.binding_checks.lock().unwrap(), vec![DataType::Releases]);
+
+    // The version is complete now: a plain run publishes nothing and checks nothing.
+    let third = RecordingPublisher::healthy();
+    assert!(harness.run(&third).await.succeeded());
+    assert!(third.binding_checks.lock().unwrap().is_empty());
+
+    // A forced run republishes everything and checks everything.
+    let forced = RecordingPublisher::healthy();
+    assert!(harness.run_with(&forced, true).await.succeeded());
+    assert_eq!(forced.binding_checks.lock().unwrap().len(), 4);
 }
 
 /// The connection opened before the download is closed on every way out of a run, not only
