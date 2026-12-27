@@ -3,6 +3,14 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+This corrects the v0.6.0 note that "a consumer that ignores unknown fields needs no change" for `skipped_lines` and `skipped_line_counts`. That holds only for a consumer that does not validate events against its vendored `event.schema.json`. The `file_complete` and `extraction_complete` schemas reject unknown properties, so a consumer that validates them against the schema vendored before v0.6.0 rejects both events, and the version never completes for it. Consumers promote the current `contracts/catalog-events/v1/schemas/event.schema.json` before the producer is deployed; the rollout order is in `contracts/catalog-events/README.md`. `musicbrainz-graph-enricher` still vendors the schema without the two fields, and `musicbrainz-sql-loader` pins a contract that points at the same older schema digest. Neither validates events at run time today, so nothing breaks now.
+
+`just contract-check` now fails when a closed event gains, loses or changes a property without a recorded version decision.
+
 ## v0.6.1 (2026-12-26)
 
 ### Release notes
