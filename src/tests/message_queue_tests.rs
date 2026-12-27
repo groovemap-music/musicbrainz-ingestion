@@ -515,6 +515,23 @@ async fn test_publish_each_counts_only_messages_confirmed_before_a_nack() {
     assert_eq!(error.confirmed, 2);
     assert_eq!(*sent.lock().unwrap(), 3, "nothing is sent after the nacked message");
     assert!(format!("{error:#}").contains("not acknowledged"), "{error:#}");
+    let unsent: Vec<&str> = error.unsent.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(unsent, ["m2", "m3", "m4"], "the nacked message and every one after it come back, in order, to be published again");
+    assert!(error.is_transient(), "a nack can clear up once the broker recovers");
+}
+
+/// Only a message returned as unroutable is not worth publishing again: a lost connection, a nack
+/// and a confirm timeout all clear up once the broker is back.
+#[test]
+fn test_is_transient_is_false_only_for_an_unroutable_message() {
+    let unroutable = check_confirmation("groovemap-musicbrainz-artists", true, Some((312, "NO_ROUTE".to_string()))).unwrap_err();
+    assert!(!is_transient(&unroutable));
+    assert!(!is_transient(&unroutable.context("Failed to send extraction_complete")), "found through context too");
+
+    let nack = check_confirmation("groovemap-musicbrainz-artists", false, None).unwrap_err();
+    assert!(is_transient(&nack));
+    assert!(is_transient(&anyhow::anyhow!("Timed out after 30s waiting for publisher confirm")));
+    assert!(is_transient(&anyhow::anyhow!("Failed to establish AMQP connection: Connection refused")));
 }
 
 #[tokio::test]

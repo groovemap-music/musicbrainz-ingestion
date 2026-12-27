@@ -16,6 +16,8 @@ use serial_test::serial;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
+use tokio::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 /// Export everything recorded so far and return the flat list of (name, attribute keys)
@@ -86,6 +88,7 @@ fn batcher_config(batch_size: usize, temp: &tempfile::TempDir) -> BatcherConfig 
         marker_path: temp.path().join("marker.json"),
         file_name: "artist.jsonl.xz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
     }
 }
 
@@ -122,7 +125,7 @@ async fn publish_path_records_publish_stage_errors() {
     let mut publisher = MockMessagePublisher::new();
     publisher
         .expect_publish_batch()
-        .returning(|_, _| Err(crate::message_queue::BatchPublishError::none_confirmed(anyhow::anyhow!("broker refused the batch"))));
+        .returning(|_, _| Err(crate::message_queue::BatchPublishError::none_confirmed(Vec::new(), anyhow::anyhow!("broker refused the batch"))));
 
     let (batch_tx, batch_rx) = mpsc::channel::<Vec<DataMessage>>(4);
     batch_tx.send(vec![sample_message("a0")]).await.expect("send batch");
@@ -136,6 +139,9 @@ async fn publish_path_records_publish_stage_errors() {
         marker_path: temp.path().join("marker.json"),
         file_name: "artist.jsonl.xz".to_string(),
         state_save_interval: 5000,
+        shutdown: CancellationToken::new(),
+        outage_limit: Duration::ZERO,
+        outage_clock: Default::default(),
     };
     let result = message_publisher(batch_rx, Arc::new(publisher), config).await;
     assert!(result.is_err(), "a failing publisher must propagate the error");

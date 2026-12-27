@@ -23,12 +23,23 @@ use self::record_floor::{CompletedCounts, CountVerdict, RecordFloor};
 use crate::config::ExtractorConfig;
 use crate::message_queue::MessagePublisher;
 use crate::runtime::{
-    BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, PublisherConfig, initial_run_outcome, message_batcher, message_publisher,
-    reset_status_after_failed_check, wait_for_trigger,
+    BatcherConfig, Delivery, ExtractionStatus, ExtractorState, MessageQueueFactory, OutageClock, PublisherConfig, deliver_through_outage,
+    initial_run_outcome, message_batcher, message_publisher, reset_status_after_failed_check, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
 use crate::types::{DataMessage, DataType, ExtractionProgress};
+
+/// How [`run_musicbrainz_loop`] ended, when it ended without an error: always on a shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEnd {
+    /// No run was cut short: the service was waiting for its next check or retry, or the run in
+    /// progress had finished.
+    Idle,
+    /// The shutdown stopped a run part-way through. The version is not finished; the state
+    /// marker is saved and the next start resumes it.
+    Interrupted,
+}
 
 /// `shutdown` is level-triggered: once cancelled it stays cancelled, so every check below (and
 /// in [`process_musicbrainz_data`] and the downloader) sees a signal no matter when it arrived.
@@ -39,21 +50,24 @@ pub async fn run_musicbrainz_loop(
     force_reprocess: bool,
     mq_factory: Arc<dyn MessageQueueFactory>,
     trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
-) -> Result<()> {
+) -> Result<LoopEnd> {
     info!("🎵 Starting MusicBrainz extraction...");
 
-    // `process_musicbrainz_data` returns Ok(false) for BOTH a real failure and a between-files
-    // shutdown; only this initial path promoted Ok(false) to Err. Short-circuit shutdown to Ok(())
+    // `process_musicbrainz_data` returns Ok(false) for BOTH a real failure and a shutdown part-way
+    // through; only this initial path promoted Ok(false) to Err. Short-circuit shutdown to Ok
     // so an operator-requested SIGTERM does not trigger the 600s failure cooldown + exit(1).
-    let outcome = process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), force_reprocess, mq_factory.clone())
-        .await
-        .and_then(|success| initial_run_outcome(success, shutdown.is_cancelled(), "MusicBrainz"));
+    let outcome = process_musicbrainz_data(config.clone(), state.clone(), shutdown.clone(), force_reprocess, mq_factory.clone()).await;
+    let interrupted = matches!(outcome, Ok(false)) && shutdown.is_cancelled();
+    let outcome = outcome.and_then(|success| initial_run_outcome(success, shutdown.is_cancelled(), "MusicBrainz"));
     if outcome.is_err() {
         // An early `?` leaves the status at Running. main keeps /health up through the failure
         // cooldown, so it must report what actually happened.
         reset_status_after_failed_check(&state).await;
     }
     outcome?;
+    if interrupted {
+        return Ok(LoopEnd::Interrupted);
+    }
 
     info!("✅ Initial MusicBrainz processing completed successfully");
 
@@ -65,7 +79,7 @@ pub async fn run_musicbrainz_loop(
     loop {
         if shutdown.is_cancelled() {
             info!("🛑 Shutdown detected, exiting MusicBrainz periodic check loop");
-            break;
+            return Ok(LoopEnd::Idle);
         }
 
         // Transition Completed → Waiting before sleeping so observers can distinguish
@@ -109,7 +123,7 @@ pub async fn run_musicbrainz_loop(
             }
             _ = shutdown.cancelled() => {
                 info!("🛑 Shutdown requested, stopping MusicBrainz periodic checks");
-                break;
+                return Ok(LoopEnd::Idle);
             }
         };
 
@@ -128,7 +142,7 @@ pub async fn run_musicbrainz_loop(
             }
             Ok(false) if shutdown.is_cancelled() => {
                 info!("🛑 {} MusicBrainz extraction stopped by shutdown", label);
-                continue;
+                return Ok(LoopEnd::Interrupted);
             }
             Ok(false) => {
                 error!("❌ {} MusicBrainz extraction completed with errors", label);
@@ -141,8 +155,6 @@ pub async fn run_musicbrainz_loop(
         let consecutive_failures = retry.as_ref().map_or(0, |r| r.consecutive_failures) + 1;
         retry = Some(Retry { consecutive_failures, force_reprocess: force_reprocess && !forced_marker_saved });
     }
-
-    Ok(())
 }
 
 /// The retry owed after a failed run.
@@ -448,6 +460,11 @@ async fn run_with_connection(
     let mut record_counts: HashMap<String, u64> = HashMap::new();
     let mut skipped_line_counts: HashMap<String, u64> = HashMap::new();
     let mut success = true;
+    // A shutdown cut the run short. It is not a failure: nothing is recorded as an error or
+    // remembered as a refusal, and the log says the run was stopped, not that it failed.
+    let mut stopped = false;
+    // One broker outage is timed from its start, across every file and completion event.
+    let outage_clock = OutageClock::default();
 
     // Each file once, in the fixed dependency order of `DataType::musicbrainz()`.
     // A file found unreadable part-way through is downloaded
@@ -461,6 +478,7 @@ async fn run_with_connection(
         if shutdown.is_cancelled() {
             warn!("🛑 Shutdown requested, stopping MusicBrainz processing between files");
             success = false;
+            stopped = true;
             break;
         }
 
@@ -557,6 +575,7 @@ async fn run_with_connection(
                 state.write().await.active_connections.remove(data_type);
                 state_marker.lock().await.save(&marker_path).await?;
                 success = false;
+                stopped = true;
                 break;
             }
             // The file cannot be read: it is missing, or its xz stream is cut short or corrupt.
@@ -596,8 +615,20 @@ async fn run_with_connection(
                         discogs_map: (*data_type == DataType::Artists).then(|| artist_discogs_map.clone()),
                         mq,
                         extract_span: &extract_span,
+                        shutdown,
+                        outage_clock: &outage_clock,
                     };
                     let (published, file_success, read_error) = publish_file(job).await;
+                    // A shutdown stops the publisher between batches, then the batcher and the
+                    // parser. Unless the whole file was read and confirmed first, the file is
+                    // stopped: not failed, not refused, and not the "file changed" mismatch below.
+                    let confirmed = state_marker.lock().await.processing_phase.progress_by_file.get(file_name).map_or(0, |f| f.messages_published);
+                    if file_success && shutdown.is_cancelled() && (published.stopped_early || confirmed != published.records) {
+                        record_stopped_file(state, &state_marker, &marker_path, *data_type, file_name, published.records, confirmed).await?;
+                        success = false;
+                        stopped = true;
+                        break;
+                    }
                     // Both passes read the same verified bytes and decide each line with the same
                     // check, so they count the same. A difference means the file changed under
                     // the run: refuse it rather than announce counts nobody checked.
@@ -676,16 +707,32 @@ async fn run_with_connection(
         // Completed and the file remains pending on the next run — instead of the
         // signal being silently and permanently dropped for a file the marker
         // already claims is done.
-        if file_success
-            && let Err(e) = mq.send_file_complete(*data_type, file_name, total_count, skipped_lines).instrument(extract_span.clone()).await
-        {
-            error!("❌ Failed to send file_complete for {}: {:#}", data_type, e);
-            telemetry::record_error(telemetry::Stage::Publish);
-            let message = format!("{file_name}: file_complete was not confirmed: {e:#}");
-            state_marker.lock().await.record_publishing_error(message.clone());
-            state.write().await.record_error(message);
-            file_success = false;
-            success = false;
+        if file_success {
+            // A broker restart right at the end of a file is waited out like one in the middle:
+            // otherwise the whole file would be sent again for want of this one message.
+            let delivery =
+                deliver_through_outage(&format!("file_complete of {file_name}"), config.broker_outage_limit, &outage_clock, shutdown, || {
+                    mq.send_file_complete(*data_type, file_name, total_count, skipped_lines).instrument(extract_span.clone())
+                })
+                .await;
+            match delivery {
+                Ok(Delivery::Done(())) => {}
+                Ok(Delivery::Stopped) => {
+                    record_stopped_file(state, &state_marker, &marker_path, *data_type, file_name, total_count, published).await?;
+                    success = false;
+                    stopped = true;
+                    break;
+                }
+                Err(e) => {
+                    error!("❌ Failed to send file_complete for {}: {:#}", data_type, e);
+                    telemetry::record_error(telemetry::Stage::Publish);
+                    let message = format!("{file_name}: file_complete was not confirmed: {e:#}");
+                    state_marker.lock().await.record_publishing_error(message.clone());
+                    state.write().await.record_error(message);
+                    file_success = false;
+                    success = false;
+                }
+            }
         }
 
         // Mark file complete only on success; on failure, save current state without marking complete
@@ -755,7 +802,17 @@ async fn run_with_connection(
     if success {
         let mb_types = DataType::musicbrainz();
         let announced = CompletedCounts { version: version.clone(), completed_at: chrono::Utc::now(), record_counts: record_counts.clone() };
-        if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, skipped_line_counts, &mb_types).await {
+        // Sent again to every exchange after an outage: a consumer that already has it treats a
+        // second one for the same version as a duplicate.
+        let delivery = deliver_through_outage("extraction_complete", config.broker_outage_limit, &outage_clock, shutdown, || {
+            mq.send_extraction_complete(&version, processing_started_at, record_counts.clone(), skipped_line_counts.clone(), &mb_types)
+        })
+        .await;
+        if let Ok(Delivery::Stopped) = delivery {
+            warn!("🛑 Shutdown requested while sending extraction_complete for MusicBrainz version {}, which is not sent", version);
+            success = false;
+            stopped = true;
+        } else if let Err(e) = delivery {
             error!("❌ Failed to send extraction_complete: {:#}", e);
             telemetry::record_error(telemetry::Stage::Publish);
             let message = format!("extraction_complete for version {version} was not confirmed: {e:#}");
@@ -772,6 +829,11 @@ async fn run_with_connection(
             state.write().await.record_error(message);
             success = false;
         }
+    } else if stopped {
+        warn!(
+            "🛑 Not sending extraction_complete for MusicBrainz version {}: the run was stopped by shutdown before every file was published",
+            version
+        );
     } else {
         error!("❌ Skipping extraction_complete broadcast — processing had failures");
     }
@@ -790,6 +852,9 @@ async fn run_with_connection(
             if let Err(e) = tokio::task::spawn_blocking(move || downloader::prune_old_versions(&root, &current, keep)).await {
                 warn!("⚠️ Pruning old MusicBrainz dump versions failed: {e:#}");
             }
+        } else if stopped {
+            sm.save(&marker_path).await?;
+            warn!("🛑 MusicBrainz processing of version {} stopped by shutdown — state marker saved; the next start resumes the version", version);
         } else {
             sm.save(&marker_path).await?;
             error!("❌ MusicBrainz processing finished with errors — not marking complete");
@@ -852,13 +917,31 @@ struct FileJob<'a> {
     mq: &'a Arc<dyn MessagePublisher>,
     /// The file's `extract` span, which the parse and publish spans hang off.
     extract_span: &'a tracing::Span,
+    /// Cancelled on SIGTERM or Ctrl+C: publishing stops between batches.
+    shutdown: &'a CancellationToken,
+    /// The run's broker outage clock.
+    outage_clock: &'a OutageClock,
 }
 
 /// Publish every record of one dump file: blocking JSONL parser -> async batcher -> async
 /// publisher. Returns what the parser read, whether every stage succeeded, and, when the file
 /// could not be read, why. Failures are already logged and recorded.
 async fn publish_file(job: FileJob<'_>) -> (jsonl_parser::ParseSummary, bool, Option<String>) {
-    let FileJob { config, state, state_marker, marker_path, file_name, file_path, data_type, version, discogs_map, mq, extract_span } = job;
+    let FileJob {
+        config,
+        state,
+        state_marker,
+        marker_path,
+        file_name,
+        file_path,
+        data_type,
+        version,
+        discogs_map,
+        mq,
+        extract_span,
+        shutdown,
+        outage_clock,
+    } = job;
 
     // Create channel for parser -> batcher -> publisher pipeline
     let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
@@ -885,6 +968,7 @@ async fn publish_file(job: FileJob<'_>) -> (jsonl_parser::ParseSummary, bool, Op
         marker_path: marker_path.to_path_buf(),
         file_name: file_name.to_string(),
         state_save_interval: config.state_save_interval,
+        shutdown: shutdown.clone(),
     };
     let batcher_handle = tokio::spawn(async move { message_batcher(parse_receiver, batch_sender, batcher_config).await });
 
@@ -897,6 +981,9 @@ async fn publish_file(job: FileJob<'_>) -> (jsonl_parser::ParseSummary, bool, Op
         marker_path: marker_path.to_path_buf(),
         file_name: file_name.to_string(),
         state_save_interval: config.state_save_interval,
+        shutdown: shutdown.clone(),
+        outage_limit: config.broker_outage_limit,
+        outage_clock: outage_clock.clone(),
     };
     // The publisher task runs under the root span so each batch's PRODUCER span is a
     // child of this file's `extract`, not a detached root.
@@ -966,6 +1053,32 @@ async fn publish_file(job: FileJob<'_>) -> (jsonl_parser::ParseSummary, bool, Op
         file_success = false;
     }
     (parse_summary, file_success, read_error)
+}
+
+/// Leave a file a shutdown cut short as it is: `in_progress` in the state marker, with the records
+/// read and confirmed so far saved, no error recorded and nothing announced. The next start reads
+/// the file and sends it again from its first record: the marker keeps counts, not a position in
+/// the file. Consumers treat a record they already hold as a no-op.
+async fn record_stopped_file(
+    state: &RwLock<ExtractorState>,
+    state_marker: &tokio::sync::Mutex<StateMarker>,
+    marker_path: &std::path::Path,
+    data_type: DataType,
+    file_name: &str,
+    read: u64,
+    confirmed: u64,
+) -> Result<()> {
+    {
+        let mut sm = state_marker.lock().await;
+        sm.update_file_records(file_name, read);
+        sm.save(marker_path).await?;
+    }
+    state.write().await.active_connections.remove(&data_type);
+    warn!(
+        "🛑 Stopped MusicBrainz {} extraction by shutdown: {} of {} records read were confirmed by the broker. State marker saved; the next start sends {} again from its first record",
+        data_type, confirmed, read, file_name
+    );
+    Ok(())
 }
 
 /// Count a failure while processing a file: on `/health` (`errors`) and `/metrics`

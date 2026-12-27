@@ -69,8 +69,9 @@ fn test_build_tracing_filter_enables_binary_events() {
 
 #[tokio::test]
 async fn test_setup_shutdown_handler_starts_uncancelled() {
-    let shutdown = setup_shutdown_handler();
+    let (shutdown, first_signal) = setup_shutdown_handler();
     assert!(!shutdown.is_cancelled(), "no signal has been delivered yet");
+    assert!(first_signal.get().is_none(), "no signal has been recorded yet");
 }
 
 #[test]

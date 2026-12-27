@@ -30,7 +30,9 @@ writable data directory.
 ones, and `release` is by far the biggest) and extracts them, so budget tens of GB of disk
 under `MUSICBRAINZ_ROOT`, a long download, and hours of parsing and publishing rather than
 minutes. Check the sizes in the dump index (`MUSICBRAINZ_DUMP_URL`) before you start; these
-figures are guidance, not measurements. Progress is checkpointed, so a stopped run resumes.
+figures are guidance, not measurements. A stopped run resumes at the file it was on: finished
+files are not sent again, but the interrupted file is sent again from its first record (see
+[Stopping and broker outages](docs/extraction.md#stopping-and-broker-outages)).
 
 **Get an image.** Each `v*` release tag publishes the image to GitHub Container Registry for
 `linux/amd64` and `linux/arm64`. Pin it by digest; there is no `latest` tag. Take the newest
@@ -134,6 +136,7 @@ default and a one-line meaning; a test fails when the source reads one that `--h
 | --- | --- | --- |
 | `RABBITMQ_HOST` / `RABBITMQ_PORT` | `rabbitmq` / `5672` | Broker address. |
 | `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD` | `groovemap` / `groovemap` | Broker credentials. Set `<VAR>_FILE` to read the value from a file (for secrets). |
+| `RABBITMQ_OUTAGE_LIMIT_SECS` | `600` | How long a run keeps publishing again, with backoff, while the broker takes no messages (a restart, a lost connection, a resource alarm) before the file fails. One outage is timed from its start across the whole run. A whole number of seconds, `0` fails on the first such error; any other value stops startup. See [Stopping and broker outages](docs/extraction.md#stopping-and-broker-outages). |
 | `MUSICBRAINZ_ROOT` | `/musicbrainz-data` | Where dumps and state markers are stored. |
 | `MUSICBRAINZ_DUMP_URL` | MetaBrainz JSON dump index | Source of dumps. |
 | `MUSICBRAINZ_EXCHANGE_PREFIX` | `groovemap-musicbrainz` | Prefix of the RabbitMQ exchange names. |

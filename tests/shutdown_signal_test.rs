@@ -266,10 +266,13 @@ fn test_sigterm_mid_download_exits_cleanly_without_a_partial_file() {
         .wait_for_exit(Duration::from_secs(5))
         .unwrap_or_else(|| panic!("still downloading 5s after SIGTERM:\n{}", binary.log()));
 
-    // An operator stop is not a failure: no cooldown, exit 0.
-    assert_eq!(status.code(), Some(0), "log:\n{}", binary.log());
+    // An operator stop is not a failure: no cooldown. The run was cut short, so the status is
+    // 143 (128 + SIGTERM), not the 0 of a service stopped while it had nothing left to do.
+    assert_eq!(status.code(), Some(143), "log:\n{}", binary.log());
     let log = binary.log();
     assert!(log.contains("Shutdown requested during MusicBrainz download"), "log:\n{log}");
+    assert!(log.contains("stopped by SIGTERM before the run finished"), "the log says the run was stopped:\n{log}");
+    assert!(!log.contains("Sleeping 600s"), "a stop must not wait out the failure cooldown:\n{log}");
     assert!(!log.contains("Attempt 1/"), "a shutdown must not be retried as a failed attempt:\n{log}");
     let version_dir = root.path().join(DUMP_VERSION);
     assert!(!version_dir.join("artist.jsonl.xz").exists(), "an interrupted entity must never be published");

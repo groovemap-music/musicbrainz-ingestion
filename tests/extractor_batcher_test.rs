@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn test_message_batcher_empty_batch() {
@@ -25,6 +26,7 @@ async fn test_message_batcher_empty_batch() {
         marker_path: PathBuf::from("/tmp/test_marker.json"),
         file_name: "test.xml".to_string(),
         state_save_interval: 100,
+        shutdown: CancellationToken::new(),
     };
 
     drop(tx);
@@ -52,6 +54,7 @@ async fn test_message_batcher_single_message() {
         marker_path: PathBuf::from("/tmp/test_marker.json"),
         file_name: "test.xml".to_string(),
         state_save_interval: 100,
+        shutdown: CancellationToken::new(),
     };
 
     // Send one message
@@ -87,6 +90,7 @@ async fn test_message_batcher_multiple_batches() {
         marker_path: PathBuf::from("/tmp/test_marker.json"),
         file_name: "test.xml".to_string(),
         state_save_interval: 100,
+        shutdown: CancellationToken::new(),
     };
 
     // Send 7 messages (should create 2 full batches + 1 partial)
@@ -135,6 +139,7 @@ async fn test_message_batcher_saves_final_state_marker() {
         marker_path: marker_path.clone(),
         file_name: "artist.jsonl.xz".to_string(),
         state_save_interval: 10000, // High interval so periodic save won't trigger
+        shutdown: CancellationToken::new(),
     };
 
     // Send 5 messages
@@ -197,6 +202,7 @@ async fn test_message_batcher_final_batch_increments_total_batches() {
         marker_path: marker_path.clone(),
         file_name: "artist.jsonl.xz".to_string(),
         state_save_interval: 10000,
+        shutdown: CancellationToken::new(),
     };
 
     // Send 3 messages (less than batch_size=10, so only a final partial batch)
@@ -249,6 +255,7 @@ async fn test_message_batcher_saves_marker_on_read_only_path_warns() {
         marker_path: PathBuf::from("/nonexistent/dir/marker.json"),
         file_name: "test.xml".to_string(),
         state_save_interval: 10000,
+        shutdown: CancellationToken::new(),
     };
 
     // Send one message so the batcher has work to do
@@ -289,6 +296,7 @@ async fn test_message_batcher_periodic_state_save() {
         marker_path: marker_path.clone(),
         file_name: "test.xml.gz".to_string(),
         state_save_interval: 10, // Save every 10 records
+        shutdown: CancellationToken::new(),
     };
 
     // Send 15 messages — should trigger periodic save at record 10

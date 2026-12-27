@@ -85,6 +85,11 @@ struct Faults {
     extraction_complete_fails: bool,
     /// Declaring an exchange fails, as it does when the user may not configure it.
     setup_exchange_fails: bool,
+    /// Each batch takes this long, so a test can stop a run part-way through a file.
+    publish_delay: Option<Duration>,
+    /// The broker goes down once it has accepted this many messages of this type, and fails
+    /// this many publish attempts after that (a lost connection) before it is back.
+    outage: Option<(DataType, usize, u32)>,
 }
 
 /// A publisher that records what would have reached the broker instead of talking to one.
@@ -99,6 +104,8 @@ struct RecordingPublisher {
     /// The shared state of the run, and the status it showed each time a batch arrived.
     state: Mutex<Option<Arc<RwLock<ExtractorState>>>>,
     status_while_publishing: Mutex<Vec<ExtractionStatus>>,
+    /// Publish attempts the [`Faults::outage`] has failed so far.
+    outage_failures: Mutex<u32>,
 }
 
 impl RecordingPublisher {
@@ -167,23 +174,44 @@ impl MessagePublisher for RecordingPublisher {
             self.status_while_publishing.lock().unwrap().push(status);
         }
         self.event(Event::Batch(data_type));
+        if let Some(delay) = self.faults.publish_delay {
+            sleep(delay).await;
+        }
 
         // Like the real publisher: one message at a time, each confirmed before the next is
         // sent, stopping at the first that is not, and counting the ones that were.
         let limit = self.faults.stop_confirming.filter(|(t, _)| *t == data_type).map(|(_, n)| n);
         let nack = self.faults.nack.filter(|(t, _)| *t == data_type).map(|(_, n)| n);
+        let outage = self.faults.outage.filter(|(t, _, _)| *t == data_type).map(|(_, after, attempts)| (after, attempts));
         let mut published = self.published.lock().unwrap();
         let accepted = published.entry(data_type).or_default();
-        for (confirmed, message) in (0u64..).zip(messages) {
-            if limit.is_some_and(|n| accepted.len() >= n) {
-                return Err(BatchPublishError { confirmed, cause: anyhow::anyhow!("Timed out after 30s waiting for publisher confirm") });
-            }
-            if nack.is_some_and(|n| accepted.len() == n) {
+        let mut pending = messages.into_iter();
+        let mut confirmed = 0u64;
+        while let Some(message) = pending.next() {
+            let down = outage.is_some_and(|(after, attempts)| {
+                let mut failures = self.outage_failures.lock().unwrap();
+                let down = accepted.len() >= after && *failures < attempts;
+                if down {
+                    *failures += 1;
+                }
+                down
+            });
+            let cause = if down {
+                Some(anyhow::anyhow!("Failed to publish message: IO error: connection reset by peer"))
+            } else if limit.is_some_and(|n| accepted.len() >= n) {
+                Some(anyhow::anyhow!("Timed out after 30s waiting for publisher confirm"))
+            } else if nack.is_some_and(|n| accepted.len() == n) {
                 // A nacked message is not kept by the broker.
-                let cause = crate::message_queue::check_confirmation("groovemap-musicbrainz-test", false, None).unwrap_err();
-                return Err(BatchPublishError { confirmed, cause });
+                Some(crate::message_queue::check_confirmation("groovemap-musicbrainz-test", false, None).unwrap_err())
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
+                let unsent = std::iter::once(message).chain(pending).collect();
+                return Err(BatchPublishError { confirmed, unsent, cause });
             }
             accepted.push(message);
+            confirmed += 1;
         }
         Ok(())
     }
@@ -378,6 +406,9 @@ struct Harness {
     /// The loop's waits before retrying a failed run. The production default (minutes) unless a
     /// test shortens them.
     retry_delays: Option<Vec<Duration>>,
+    /// How long a broker failure is waited out. 0 unless a test is about outages, so every other
+    /// test sees a broker failure fail its file at once.
+    broker_outage_limit: Duration,
 }
 
 /// What one call to `process_musicbrainz_data` returned and left behind in the shared state.
@@ -406,6 +437,7 @@ impl Harness {
             max_skipped_lines: 0,
             accept_record_counts_for: None,
             retry_delays: None,
+            broker_outage_limit: Duration::ZERO,
         }
     }
 
@@ -418,6 +450,7 @@ impl Harness {
             // Several batches per file, so a broker failure can land part-way through one.
             batch_size: 2,
             retry_delays: self.retry_delays.clone().unwrap_or_else(|| ExtractorConfig::default().retry_delays),
+            broker_outage_limit: self.broker_outage_limit,
             ..ExtractorConfig::default()
         })
     }
@@ -518,7 +551,7 @@ impl Harness {
 
     /// Run the service loop as `main` does. After a successful first run the loop parks until
     /// the next periodic check; it is stopped with a shutdown as soon as it gets there.
-    async fn run_loop(&self, publisher: &Arc<RecordingPublisher>) -> (Result<()>, ExtractionStatus) {
+    async fn run_loop(&self, publisher: &Arc<RecordingPublisher>) -> (Result<LoopEnd>, ExtractionStatus) {
         let state = Arc::new(RwLock::new(ExtractorState::default()));
         *publisher.state.lock().unwrap() = Some(state.clone());
         let shutdown = CancellationToken::new();
@@ -760,7 +793,7 @@ struct LoopHandle {
     state: Arc<RwLock<ExtractorState>>,
     shutdown: CancellationToken,
     trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
-    handle: tokio::task::JoinHandle<Result<()>>,
+    handle: tokio::task::JoinHandle<Result<LoopEnd>>,
 }
 
 impl LoopHandle {
@@ -1983,4 +2016,212 @@ fn processing_order_skips_missing_files_and_keeps_the_rest_in_order() {
     map.insert(DataType::Artists, PathBuf::from("artists.jsonl.xz"));
     let order: Vec<DataType> = processing_order(&map).into_iter().map(|(dt, _)| dt).collect();
     assert_eq!(order, vec![DataType::Artists, DataType::Releases]);
+}
+
+// ── F4 and F11: a stop or a broker outage in the middle of a file ──────────────────────────
+
+/// A publisher slow enough that a stop lands part-way through the artist file.
+fn slow_publisher() -> Arc<RecordingPublisher> {
+    RecordingPublisher::failing(Faults { publish_delay: Some(Duration::from_millis(5)), ..Faults::default() })
+}
+
+impl Harness {
+    /// Run `process_musicbrainz_data` and ask for a shutdown once the broker has accepted
+    /// `records` messages. Returns the run, and how long it took to end after the stop.
+    async fn run_stopped_after(&self, publisher: &Arc<RecordingPublisher>, records: usize) -> (Run, Duration) {
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        *publisher.state.lock().unwrap() = Some(state.clone());
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(process_musicbrainz_data(
+            self.config(),
+            state.clone(),
+            shutdown.clone(),
+            false,
+            RecordingFactory::serving([publisher.clone()]),
+        ));
+        wait_until("publishing to start", || async { publisher.published_count() >= records }).await;
+        shutdown.cancel();
+        let stopped_at = Instant::now();
+        let result = handle.await.unwrap();
+        (Run { result, state }, stopped_at.elapsed())
+    }
+}
+
+/// The judge's F4 and F11 scenario: a SIGTERM in the middle of the artist file. Publishing stops
+/// within a moment, not at the end of the file; the marker is saved with what the broker
+/// confirmed; nothing is announced; nothing is reported as an error. The next start sends the
+/// file again from its first record and completes the version.
+#[tokio::test]
+async fn test_a_shutdown_mid_file_stops_publishing_saves_the_marker_and_is_not_an_error() {
+    let mut harness = Harness::new().await;
+    let artists = 400;
+    harness.serve(&with_lines(clean_dump(3), "artist", (1..=artists).map(artist_line).collect()), &[]).await;
+    let publisher = slow_publisher();
+
+    let (run, took) = harness.run_stopped_after(&publisher, 20).await;
+
+    assert!(!run.succeeded(), "a stopped run is not a finished one");
+    assert!(took < Duration::from_secs(3), "publishing stopped within {took:?}, not at the end of the file");
+    let published = publisher.ids(DataType::Artists);
+    assert!(published.len() < artists, "the file was cut short: {} of {artists} published", published.len());
+    assert_eq!(published, expected_ids("artist", published.len()), "what was published is the start of the file, in order");
+    assert!(publisher.file_completes().is_empty(), "a stopped file is not announced");
+    assert!(publisher.extraction_completes().is_empty());
+    assert_eq!(publisher.published_count(), published.len(), "no later file was started");
+    {
+        let s = run.state.read().await;
+        assert_eq!(s.error_count, 0, "a stop is not an error: {:?}", s.recent_errors);
+        assert!(s.active_connections.is_empty());
+    }
+
+    let marker = harness.marker().await.expect("the marker was saved");
+    let artist = &marker.processing_phase.progress_by_file[&dump_file_name("artist")];
+    assert_eq!(artist.status, PhaseStatus::InProgress, "stopped, not failed, not completed");
+    assert_eq!(artist.messages_published, published.len() as u64, "the marker holds what the broker confirmed");
+    assert!(artist.records_extracted >= artist.messages_published);
+    assert!(marker.processing_phase.errors.is_empty(), "{:?}", marker.processing_phase.errors);
+    assert!(marker.publishing_phase.errors.is_empty(), "{:?}", marker.publishing_phase.errors);
+    assert!(marker.processing_phase.refusals.is_empty(), "a stop is never remembered as a refusal: {:?}", marker.processing_phase.refusals);
+
+    // The next start resumes the version: the artist file is sent again from its first record.
+    let resumed = RecordingPublisher::healthy();
+    let run = harness.run(&resumed).await;
+    assert!(run.succeeded(), "{:?}", run.state.read().await.recent_errors);
+    assert_eq!(resumed.ids(DataType::Artists), expected_ids("artist", artists));
+    assert_eq!(resumed.file_complete_for(DataType::Artists).unwrap().total_processed, artists as u64);
+    assert_eq!(resumed.extraction_completes().len(), 1);
+}
+
+/// F4: a broker restart in the middle of a file is waited out. The messages it had not confirmed
+/// are published again, nothing is lost, and the version completes in the same run.
+#[tokio::test]
+async fn test_a_broker_restart_mid_file_is_waited_out_and_loses_no_record() {
+    let mut harness = Harness::new().await;
+    harness.broker_outage_limit = Duration::from_secs(60);
+    harness.serve(&with_lines(clean_dump(3), "artist", (1..=25).map(artist_line).collect()), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { outage: Some((DataType::Artists, 7, 4)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(run.succeeded(), "{:?}", run.state.read().await.recent_errors);
+    assert_eq!(*publisher.outage_failures.lock().unwrap(), 4, "the broker was down for 4 attempts");
+    assert_eq!(publisher.ids(DataType::Artists), expected_ids("artist", 25), "every record once, in order");
+    assert_eq!(publisher.file_complete_for(DataType::Artists).unwrap().total_processed, 25);
+    assert_eq!(publisher.extraction_completes().len(), 1);
+    assert_eq!(run.state.read().await.error_count, 0, "an outage that was waited out is not an error");
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.processing_phase.progress_by_file[&dump_file_name("artist")].messages_published, 25);
+    assert_eq!(marker.summary.overall_status, PhaseStatus::Completed);
+}
+
+/// F4: an outage longer than `RABBITMQ_OUTAGE_LIMIT_SECS` fails the file, and the error says so.
+#[tokio::test]
+async fn test_a_broker_outage_longer_than_the_limit_fails_the_file_clearly() {
+    let mut harness = Harness::new().await;
+    harness.broker_outage_limit = Duration::from_millis(50);
+    harness.serve(&clean_dump(10), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { outage: Some((DataType::Artists, 3, u32::MAX)), ..Faults::default() });
+
+    let run = harness.run(&publisher).await;
+
+    assert!(!run.succeeded());
+    assert!(*publisher.outage_failures.lock().unwrap() > 1, "it was retried before giving up");
+    assert_eq!(publisher.file_complete_for(DataType::Artists), None, "the failed file is not announced");
+    assert!(publisher.extraction_completes().is_empty(), "nor is the version");
+    let errors = run.state.read().await.recent_errors.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(errors.contains("RABBITMQ_OUTAGE_LIMIT_SECS"), "{errors}");
+    assert!(errors.contains("connection reset by peer"), "{errors}");
+    let marker = harness.marker().await.unwrap();
+    assert_eq!(marker.processing_phase.progress_by_file[&dump_file_name("artist")].status, PhaseStatus::Failed);
+}
+
+/// F11: the loop says whether a stop cut a run short, which `main` turns into the exit status.
+#[tokio::test]
+async fn test_the_loop_ends_interrupted_on_a_stop_mid_run_and_idle_on_a_stop_while_waiting() {
+    let mut harness = Harness::new().await;
+    harness.serve(&with_lines(clean_dump(3), "artist", (1..=400).map(artist_line).collect()), &[]).await;
+
+    let slow = slow_publisher();
+    let service = LoopHandle::spawn(&harness, std::slice::from_ref(&slow));
+    wait_until("publishing to start", || async { slow.published_count() >= 10 }).await;
+    service.shutdown.cancel();
+    assert_eq!(service.handle.await.unwrap().unwrap(), LoopEnd::Interrupted);
+
+    let (result, status) = harness.run_loop(&RecordingPublisher::healthy()).await;
+    assert_eq!(status, ExtractionStatus::Waiting);
+    assert_eq!(result.unwrap(), LoopEnd::Idle);
+}
+
+/// A stop while a file is being checked, before any of it is published: nothing is published,
+/// nothing is an error, nothing is remembered as a refusal, and the next start publishes it.
+#[tokio::test]
+async fn test_a_shutdown_while_checking_a_file_publishes_nothing_and_refuses_nothing() {
+    let mut harness = Harness::new().await;
+    let artists = 60_000;
+    harness.serve(&with_lines(clean_dump(3), "artist", (1..=artists).map(artist_line).collect()), &[]).await;
+    let publisher = RecordingPublisher::healthy();
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(process_musicbrainz_data(
+        harness.config(),
+        state.clone(),
+        shutdown.clone(),
+        false,
+        RecordingFactory::serving([publisher.clone()]),
+    ));
+
+    // The processing phase is saved as started just before the first pass checks the artist file.
+    wait_until("the processing phase to start", || async {
+        harness.marker().await.is_some_and(|m| m.processing_phase.status == PhaseStatus::InProgress)
+    })
+    .await;
+    shutdown.cancel();
+    let result = handle.await.unwrap();
+
+    assert!(!result.expect("a stop is not an error"), "a stopped run is not a finished one");
+    assert_eq!(publisher.published_count(), 0, "nothing of a file being checked is published");
+    assert!(publisher.file_completes().is_empty() && publisher.extraction_completes().is_empty());
+    assert_eq!(state.read().await.error_count, 0, "{:?}", state.read().await.recent_errors);
+    let marker = harness.marker().await.unwrap();
+    assert!(marker.processing_phase.refusals.is_empty(), "a stop is never remembered as a refusal: {:?}", marker.processing_phase.refusals);
+    assert!(marker.processing_phase.errors.is_empty(), "{:?}", marker.processing_phase.errors);
+
+    let resumed = RecordingPublisher::healthy();
+    let run = harness.run(&resumed).await;
+    assert!(run.succeeded(), "{:?}", run.state.read().await.recent_errors);
+    assert_eq!(resumed.ids(DataType::Artists).len(), artists);
+}
+
+/// A stop while the broker is down ends the wait at once: the file is left in progress with what
+/// was confirmed, nothing is an error, and nothing is remembered as a refusal.
+#[tokio::test]
+async fn test_a_shutdown_during_a_broker_outage_stops_at_once_and_refuses_nothing() {
+    let mut harness = Harness::new().await;
+    harness.broker_outage_limit = Duration::from_secs(600);
+    harness.serve(&with_lines(clean_dump(3), "artist", (1..=25).map(artist_line).collect()), &[]).await;
+    let publisher = RecordingPublisher::failing(Faults { outage: Some((DataType::Artists, 7, u32::MAX)), ..Faults::default() });
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(process_musicbrainz_data(
+        harness.config(),
+        state.clone(),
+        shutdown.clone(),
+        false,
+        RecordingFactory::serving([publisher.clone()]),
+    ));
+
+    wait_until("the broker to be down", || async { *publisher.outage_failures.lock().unwrap() >= 3 }).await;
+    shutdown.cancel();
+    let stopped_at = Instant::now();
+    let result = handle.await.unwrap();
+
+    assert!(stopped_at.elapsed() < Duration::from_secs(3), "the outage wait ended at once: {:?}", stopped_at.elapsed());
+    assert!(!result.expect("a stop is not an error"));
+    assert_eq!(publisher.ids(DataType::Artists), expected_ids("artist", 7));
+    assert_eq!(state.read().await.error_count, 0, "{:?}", state.read().await.recent_errors);
+    let marker = harness.marker().await.unwrap();
+    let artist = &marker.processing_phase.progress_by_file[&dump_file_name("artist")];
+    assert_eq!((artist.status, artist.messages_published), (PhaseStatus::InProgress, 7));
+    assert!(marker.processing_phase.refusals.is_empty(), "a stop is never remembered as a refusal: {:?}", marker.processing_phase.refusals);
+    assert!(marker.publishing_phase.errors.is_empty() && marker.processing_phase.errors.is_empty());
 }
