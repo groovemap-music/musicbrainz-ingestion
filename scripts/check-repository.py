@@ -217,7 +217,7 @@ require("secrets: inherit" not in ci_workflow, "CI must map only the Codecov sec
 
 jobs_block = ci_workflow.split("\njobs:\n", maxsplit=1)[1]
 require(
-    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["automation-pin", "required"],
+    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["automation-pin", "required", "quickstart-smoke"],
     "normal and Dependabot pull requests must use one identical required job graph",
 )
 for marker in (
@@ -248,6 +248,20 @@ for marker in (
     require(marker in automation_pin_job, f"the caller-owned Automation pin job is missing: {marker}")
 require("secrets" not in automation_pin_job and "check-command" not in automation_pin_job, "Automation pin must not use secrets or caller commands")
 require("uses:" in automation_pin_job and automation_pin_job.count("uses:") == 1, "Automation pin may use only actions/checkout")
+
+# The Quick start smoke runs both documented starts with the image built from the commit; a test that
+# only read the README's text once passed while neither start could ingest anything.
+quickstart_job = jobs_block.split("\n  quickstart-smoke:\n", maxsplit=1)[1]
+for marker in (
+    "runs-on: ubuntu-24.04",
+    "permissions:\n      contents: read",
+    "persist-credentials: false",
+    "--tag musicbrainz-ingestion:local .",
+    "run: python3 -I -B scripts/quickstart_smoke.py --image musicbrainz-ingestion:local",
+):
+    require(marker in quickstart_job, f"the Quick start smoke job is missing: {marker}")
+require("secrets" not in quickstart_job, "the Quick start smoke must not use secrets")
+require(quickstart_job.count("uses:") == 1, "the Quick start smoke may use only actions/checkout")
 
 for workflow in (ci_workflow, release_workflow):
     for reference in re.findall(r"^\s*uses:\s*([^\s#]+)", workflow, re.MULTILINE):

@@ -117,6 +117,12 @@ audit: bootstrap
 cyclonedx: bootstrap
     mise exec {{cargo_cyclonedx_tool}} -- cargo cyclonedx --format json
 
+# The README's two Quick starts, for real: `docker compose up`, then the bring-your-own-broker
+# commands, each against a small fixture dump served from this machine. Needs Docker and an image
+# (`just image` builds the default); CI runs it with the image built from the commit.
+quickstart-smoke image="musicbrainz-ingestion:local":
+    mise exec -- python scripts/quickstart_smoke.py --image "{{image}}"
+
 # The version label comes from Cargo.toml; scripts/check_image_build.py rejects a literal default.
 image:
     docker build --pull --build-arg "BUILD_VERSION=$(mise exec -- python scripts/check_image_build.py --cargo-version)" --tag musicbrainz-ingestion:local .
