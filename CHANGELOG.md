@@ -3,6 +3,21 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.1 (2026-12-26)
+
+### Release notes
+
+A `MUSICBRAINZ_KEEP_VERSIONS` value that is not a whole number of 1 or more now stops startup, instead of being read as 1. This corrects v0.6.0, whose notes said such a value means 1: with that behaviour a typo such as `3x` deleted every dump but the newest. Check the value before upgrading.
+
+- **A mistyped value stops startup.** The service logs `❌ Configuration error: MUSICBRAINZ_KEEP_VERSIONS must be a whole number of 1 or more, got "3x"` and exits with status 1. The value is shown as it was set, quotes included. Nothing is downloaded or deleted first. Fix the value and start the service again; a restart policy keeps restarting it until the value is fixed.
+- **Accepted values** are whole numbers of 1 or more. Spaces around the number are ignored, and a leading `+` is accepted. `0`, negative numbers and anything else (such as `1.5`, `2 3` or `three`) stop startup.
+- **Unset or blank means 1.** Only the version just processed is kept. Setting nothing behaves exactly as before.
+- **Older dumps are still deleted down to the kept count.** Deletion happens only after a version finishes and is announced with `extraction_complete`. Every older version directory under `MUSICBRAINZ_ROOT` is deleted until only the `MUSICBRAINZ_KEEP_VERSIONS` newest remain. A failed run deletes nothing.
+
+### Fix
+
+- **config**: refuse invalid MUSICBRAINZ_KEEP_VERSIONS at startup
+
 ## v0.6.0 (2026-12-26)
 
 ### Release notes
