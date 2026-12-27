@@ -14,6 +14,11 @@
 services:
   rabbitmq:
     image: rabbitmq:4-management@sha256:d74949457982b2e9d353f8c983f6b490b3b19b83c75209761c338df4c886fc52
+    # The broker, and so every `docker exec` into it, the health check's rabbitmq-diagnostics
+    # among them, runs as the image's own rabbitmq user. A CLI run as root that reaches
+    # /var/lib/rabbitmq/.erlang.cookie before the server does creates it owned by root, and the
+    # server then fails to boot (eacces): a first health check on a slow machine could do that.
+    user: rabbitmq
     environment:
       # Loads every .json file in the directory: the user first, then the topology.
       RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbitmq_management load_definitions "/etc/rabbitmq/definitions"
