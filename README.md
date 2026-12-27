@@ -32,49 +32,64 @@ under `MUSICBRAINZ_ROOT`, a long download, and hours of parsing and publishing r
 minutes. Check the sizes in the dump index (`MUSICBRAINZ_DUMP_URL`) before you start; these
 figures are guidance, not measurements. Progress is checkpointed, so a stopped run resumes.
 
-**Pick a release image.** Images are published per release and pinned by digest; there is no
-`latest` tag. The reference has the shape
-`ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>`. Find the newest
-version under this repository's GitHub Releases (or its package page), then resolve its digest:
+**Get an image.** Each `v*` release tag publishes the image to GitHub Container Registry for
+`linux/amd64` and `linux/arm64`. Pin it by digest; there is no `latest` tag. Take the newest
+version from this repository's GitHub Releases (or its package page), then resolve its digest:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/groovemap-music/musicbrainz-ingestion:<version>
+docker buildx imagetools inspect ghcr.io/groovemap-music/musicbrainz-ingestion:<version>   # prints Digest: sha256:...
 export MUSICBRAINZ_INGESTION_IMAGE=ghcr.io/groovemap-music/musicbrainz-ingestion:<version>@sha256:<digest>
 ```
 
-**Easiest start: Compose.** [`compose.yaml`](compose.yaml) starts a broker with the four
-exchanges and one bound queue, plus that image (it refuses to start until
-`MUSICBRAINZ_INGESTION_IMAGE` is set):
+**No released image, or running your own change?** Build one from this checkout. It is an LTO
+release build, so the first build is slow:
+
+```bash
+just image   # or, without just and mise: docker build --tag musicbrainz-ingestion:local .
+export MUSICBRAINZ_INGESTION_IMAGE=musicbrainz-ingestion:local
+```
+
+Both starts below take whichever image `MUSICBRAINZ_INGESTION_IMAGE` names.
+
+**Easiest start: Compose.** [`compose.yaml`](compose.yaml) starts a RabbitMQ broker with the
+producer's user, the four exchanges and one bound queue, plus that image (it refuses to start
+until `MUSICBRAINZ_INGESTION_IMAGE` is set):
 
 ```bash
 docker compose up
 curl http://localhost:8000/health
 ```
 
+The broker's only user is the producer's default, `groovemap` / `groovemap`, defined in
+[`deploy/rabbitmq-compose-user.json`](deploy/rabbitmq-compose-user.json). It is weak on purpose
+and stays on your machine: AMQP is reachable only inside the Compose network, and the management
+UI (`http://localhost:15672`, same login) and `/health` are published on loopback only. Change
+the password in that file, and pass it to the producer as `RABBITMQ_PASSWORD`, before you
+publish any of these ports further.
+
 **Bring your own broker.** The producer publishes every message with the AMQP `mandatory`
 flag to four fanout exchanges. An exchange with no bound queue returns each message as
-unroutable, so the file fails and the run fails. Create the user and bind a queue first
-(the producer declares the exchanges itself, but a queue can only be bound once they exist,
-so declare them here too; the arguments match what the producer declares):
+unroutable, so the file fails and the run fails. So give the producer a user, then load
+[`deploy/rabbitmq-definitions.json`](deploy/rabbitmq-definitions.json): the four exchanges
+(with the arguments the producer declares), a `musicbrainz-events` queue, and its four bindings.
+Choose the user's password and `export RABBITMQ_PASSWORD='<your password>'` first; the
+`docker run` below passes it on. Run these where `rabbitmqctl` reaches your broker (RabbitMQ 4,
+the version `compose.yaml` pins); for a broker in a container, put `docker exec -i <container>`
+in front of each line:
 
 ```bash
-rabbitmqctl add_user groovemap groovemap
+rabbitmqctl add_user groovemap "$RABBITMQ_PASSWORD"
 rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
-for t in artists labels release-groups releases; do
-  rabbitmqadmin declare exchange name="groovemap-musicbrainz-$t" type=fanout durable=true
-done
-rabbitmqadmin declare queue name=musicbrainz-events durable=true
-for t in artists labels release-groups releases; do
-  rabbitmqadmin declare binding source="groovemap-musicbrainz-$t" destination=musicbrainz-events
-done
+rabbitmqctl import_definitions < deploy/rabbitmq-definitions.json
 ```
 
-Then pull the released image and run it:
+Then run the image (skip `docker pull` for an image you built):
 
 ```bash
 docker pull "$MUSICBRAINZ_INGESTION_IMAGE"
 docker run --rm -p 127.0.0.1:8000:8000 \
   -e TRIGGER_TOKEN=change-me \
+  -e RABBITMQ_PASSWORD \
   --add-host=host.docker.internal:host-gateway \
   -e RABBITMQ_HOST=host.docker.internal \
   -v musicbrainz-data:/musicbrainz-data \
@@ -82,17 +97,25 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 curl http://localhost:8000/health
 ```
 
+`RABBITMQ_HOST` defaults to `rabbitmq`, a Compose service name, so the command above
+overrides it to reach a broker on your machine. `--add-host` makes `host.docker.internal`
+resolve on Linux, where it is the Docker bridge address: a broker installed on the host listens
+there by default, but a broker in a container must publish `5672` on that address too (or put
+both containers on one Docker network and set `RABBITMQ_HOST` to the broker's name). Docker
+Desktop already provides `host.docker.internal`. To use another user, pass it as
+`RABBITMQ_USERNAME`. RabbitMQ's built-in `guest` user only accepts loopback connections, so a
+container cannot use it.
+
 `/health` answers `200` with `"status":"healthy"`, and `503` with `"status":"unhealthy"` while the
 last run is `failed` (the same words and codes as discogs-ingestion). The image health check probes
 `HEALTH_PORT` (default `8000`).
 
-`RABBITMQ_HOST` defaults to `rabbitmq`, a Compose service name, so the command above
-overrides it to reach a broker on your machine. (`--add-host` makes
-`host.docker.internal` resolve on Linux; Docker Desktop already provides it.) The default
-credentials are `groovemap` / `groovemap`. RabbitMQ's built-in `guest` user only accepts
-loopback connections, so a container cannot use it. Or use different credentials and pass
-them as `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`. To build the image yourself instead
-(a slow, LTO release build), run `just image` and use `musicbrainz-ingestion:local`.
+**Both starts are tested.** `just quickstart-smoke` (CI runs it on every change, with the image
+built from that commit) serves a small MusicBrainz-shaped dump from your machine, runs
+`docker compose up`, then the bring-your-own-broker commands above against a plain broker of the
+pinned version, and checks that every record and every completion event reaches the queue. It
+contacts no live service. It tests `musicbrainz-ingestion:local` unless you name another image:
+`just quickstart-smoke <image>`.
 
 The service checks for a newer MusicBrainz dump when it starts and then every
 `PERIODIC_CHECK_DAYS` days. A later run that fails is retried after 5 minutes, then
