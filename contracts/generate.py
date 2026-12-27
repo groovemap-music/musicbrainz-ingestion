@@ -27,6 +27,9 @@ SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
 # The media taxonomy is vendored verbatim from the design repository (see
 # contracts/catalog-events/README.md); it is never generated or rewritten here.
 VOCAB_ROOT = EVENTS_ROOT / "vocab"
+# Closed events (additionalProperties: false) as first published, plus the recorded decisions
+# that let one change inside v1. See "Changing a closed event" in the contract README.
+CLOSED_EVENTS_PATH = EVENTS_ROOT / "closed-events.json"
 VENDORED_MEDIA_TAXONOMY_PATH = VOCAB_ROOT / "media-taxonomy.json"
 VENDORED_VOCAB_SOURCE_PATH = VOCAB_ROOT / "source.json"
 
@@ -215,6 +218,55 @@ def schema_errors() -> list[str]:
     return errors
 
 
+def closed_event_errors(record: dict[str, Any] | None = None, defs: dict[str, Any] | None = None) -> list[str]:
+    """Fail when a closed event gains, loses or changes a property without a recorded decision.
+
+    A consumer that validates against the schema it vendored rejects any message with a property
+    that schema forbids, so growing a closed event is a version decision, not a silent edit.
+    Inside v1 the only decision available is an optional property added (`additive-optional`),
+    which consumers must promote before the producer ships. Anything else needs a new version.
+    """
+    if record is None:
+        record = json.loads(CLOSED_EVENTS_PATH.read_text(encoding="utf-8"))
+    published = record["published"]
+    decisions = {(d["event"], d["property"], d["change"]): d for d in record["decisions"]}
+    if defs is None:
+        defs = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))["$defs"]
+    errors: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for event, old in published.items():
+        current = defs.get(event)
+        if current is None:
+            errors.append(f"closed event {event} was removed; that needs a new contract version")
+            continue
+        if current.get("additionalProperties") is not False:
+            errors.append(f"closed event {event} is no longer closed; that needs a new contract version")
+        changes: list[tuple[str, str]] = []
+        for name in sorted(old["properties"].keys() | current["properties"].keys()):
+            before, after = old["properties"].get(name), current["properties"].get(name)
+            if before == after:
+                continue
+            changes.append((name, "added" if before is None else "removed" if after is None else "changed"))
+        if sorted(old["required"]) != sorted(current["required"]):
+            changes.append(("required", "changed"))
+        for name, change in changes:
+            key = (event, name, change)
+            seen.add(key)
+            decision = decisions.get(key)
+            if decision is None:
+                errors.append(
+                    f"{event}: property {name} was {change} with no version decision; record one in "
+                    f"{CLOSED_EVENTS_PATH.relative_to(ROOT)} or move to a new contract version"
+                )
+            elif decision.get("decision") != "additive-optional" or change != "added":
+                errors.append(f"{event}: {name} {change} cannot be decided inside v1; it needs a new contract version")
+            elif name in current["required"]:
+                errors.append(f"{event}: {name} was added as required; an additive field must stay optional")
+    for key in sorted(decisions.keys() - seen):
+        errors.append(f"decision for {key[0]}.{key[1]} ({key[2]}) matches no change in the schema; remove it")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
@@ -243,6 +295,11 @@ def main() -> int:
     if schema_problems:
         sys.stderr.write("event schema disagrees with the generated bindings:\n")
         sys.stderr.write("".join(f"  {error}\n" for error in schema_problems))
+        return 1
+    closed_problems = closed_event_errors()
+    if closed_problems:
+        sys.stderr.write("closed event changed without a version decision:\n")
+        sys.stderr.write("".join(f"  {error}\n" for error in closed_problems))
         return 1
     vocab_errors = vendored_vocab_errors()
     if vocab_errors:

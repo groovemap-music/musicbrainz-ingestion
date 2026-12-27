@@ -54,6 +54,46 @@ unknown. `just contract` writes their names into the generated bindings
 (`SKIPPED_LINES_FIELD`, `SKIPPED_LINE_COUNTS_FIELD`), and `just contract-check` fails if the
 schema stops declaring them or makes them required.
 
+## Changing a closed event
+
+`file_complete` and `extraction_complete` are closed: their schemas set
+`additionalProperties: false`. A consumer that validates a message against the schema it
+vendored rejects any property that schema does not list, so adding a property to a closed
+event is not additive for that consumer until it has promoted the new schema. `data` events
+are open and do not have this problem.
+
+`closed-events.json` records each closed event as first published (v0.5.1, `published`; never
+edit it) and the decisions that let one change inside v1 (`decisions`). `just contract-check`
+fails when a closed event gains, loses or changes a property, changes its `required` list, or
+stops being closed, and no decision covers that exact change. It also fails on a decision
+that matches no change.
+
+The only decision available inside v1 is `additive-optional`: a property added to a closed
+event, optional, never required. Removing or changing a property, making one required, or
+opening the event needs a new contract version (a new `v2/` directory beside `v1/`), not an
+entry in `decisions`. `skipped_lines` and `skipped_line_counts` (v0.6.0) are the two recorded
+decisions.
+
+### New messages read with an older vendored schema
+
+A message with a new property fails a closed event's validation in a consumer whose vendored
+schema predates it, and a consumer that validates control events then drops the event that
+ends a dump version: nothing purges stale rows, and the version never completes. The same
+holds for any future closed-event property. The other direction is safe: a message published
+before a field existed still validates against the newer schema, because the field is
+optional, and a consumer must treat its absence as unknown.
+
+### Rollout order
+
+1. Land the schema change here and release it.
+2. Each consumer promotes the new `schemas/event.schema.json` (and its `contract.json`
+   digest) from that reviewed commit, and releases.
+3. Only then deploy the producer that sends the new property.
+
+Roll back in reverse: producer first, then consumers. Deploying the producer before step 2 is
+the failure above. A producer already running ahead of its consumers is repaired by promoting
+the schema in each consumer, not by restarting the producer.
+
 ## Release media fields
 
 `releases` events carry two media fields, both additive within contract v1 -- a consumer

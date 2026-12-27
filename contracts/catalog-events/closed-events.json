@@ -1,0 +1,83 @@
+{
+  "comment": "Shapes of the closed (additionalProperties: false) v1 events as first published, v0.5.1 (466950c). Never edit 'published'. A closed event may change in v1 only through an entry in 'decisions'; generate.py --check fails on any difference between 'published' and the schema that no decision covers.",
+  "decisions": [
+    {
+      "change": "added",
+      "decision": "additive-optional",
+      "event": "file_complete",
+      "property": "skipped_lines",
+      "since": "0.6.0"
+    },
+    {
+      "change": "added",
+      "decision": "additive-optional",
+      "event": "extraction_complete",
+      "property": "skipped_line_counts",
+      "since": "0.6.0"
+    }
+  ],
+  "published": {
+    "extraction_complete": {
+      "properties": {
+        "record_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "type": {
+          "const": "extraction_complete"
+        },
+        "version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_counts",
+        "started_at",
+        "timestamp",
+        "type",
+        "version"
+      ]
+    },
+    "file_complete": {
+      "properties": {
+        "data_type": {
+          "type": "string"
+        },
+        "file": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "total_processed": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "file_complete"
+        }
+      },
+      "required": [
+        "data_type",
+        "file",
+        "timestamp",
+        "total_processed",
+        "type"
+      ]
+    }
+  }
+}
