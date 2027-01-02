@@ -156,9 +156,16 @@ SHA-256 digest the copy was vendored from:
   "source": "design",
   "path": "taxonomy/media/v1/media-taxonomy.json",
   "commit": "<40-char design repo commit sha>",
-  "sha256": "<sha256 of the vendored file>"
+  "sha256": "<sha256 of the vendored file>",
+  "contract_path": "taxonomy/media/v1/contract.sha256",
+  "contract_sha256": "<sha256 of design's contract manifest>"
 }
 ```
+
+`vocab/media-contract.sha256` is design's `taxonomy/media/v1/contract.sha256`, vendored
+verbatim; `contract_sha256` is the contract digest this repository pins. The conformance
+fixtures under `src/musicbrainz/tests/fixtures/media/` must match the manifest's
+`fixtures/` lines file for file (`media_tests.rs` checks this without freezing a count).
 
 `just contract-check` fails if `vocab/media-taxonomy.json` is missing or its digest no
 longer matches `vocab/source.json`. `just contract` never writes or rewrites either file
@@ -181,7 +188,10 @@ longer matches `vocab/source.json`. `just contract` never writes or rewrites eit
       contracts/catalog-events/vocab/media-taxonomy.json
    ```
 
-3. Update `vocab/source.json` with the new commit sha (full 40 characters) and digest.
+3. Copy `taxonomy/media/v1/contract.sha256` to `vocab/media-contract.sha256`, replace the
+   conformance fixtures with the manifest's `fixtures/` files, and update
+   `vocab/source.json` with the new commit sha (full 40 characters), the vocabulary digest
+   and `contract_sha256` (the digest of the manifest file).
 4. Run `just check` (or at least `just contract-check`) to confirm the vendored copy and
    the source record agree.
 

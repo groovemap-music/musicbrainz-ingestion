@@ -10,17 +10,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::musicbrainz::jsonl_parser::parse_mb_release_line;
 use crate::musicbrainz::media::{attach_media_block, map_musicbrainz_release, release_view};
 use crate::types::calculate_content_hash;
 
-/// The vendored conformance suite: 19 pairs at the pinned design commit, of which the seven
-/// `musicbrainz-*` ones exercise this producer. The 12 `discogs-*` pairs are carried
-/// unchanged so the vendored suite matches the pinned upstream set file for file; the Discogs
-/// producer owns their mapper.
-const FIXTURE_TOTAL: usize = 19;
-const MUSICBRAINZ_FIXTURE_TOTAL: usize = 7;
+/// The vendored conformance suite is whatever design's contract manifest lists (vendored as
+/// `contracts/catalog-events/vocab/media-contract.sha256`, pinned by digest in `source.json`).
+/// The `musicbrainz-*` pairs exercise this producer; the `discogs-*` pairs are carried
+/// unchanged so the suite matches the pinned upstream set file for file, and the Discogs
+/// producer owns their mapper. No count is frozen here: a re-vendor changes the manifest, not
+/// this file.
+const CONTRACT_MANIFEST: &str = include_str!("../../../contracts/catalog-events/vocab/media-contract.sha256");
+const VENDOR_SOURCE: &str = include_str!("../../../contracts/catalog-events/vocab/source.json");
+
+/// The fixture lines of design's contract manifest: `(file name, sha256)`.
+fn manifest_fixtures() -> Vec<(String, String)> {
+    CONTRACT_MANIFEST
+        .lines()
+        .filter_map(|line| {
+            let (digest, path) = line.split_once("  ")?;
+            let name = path.strip_prefix("fixtures/")?;
+            Some((name.to_string(), digest.to_string()))
+        })
+        .collect()
+}
 
 fn fixture_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/musicbrainz/tests/fixtures/media")
@@ -54,14 +69,34 @@ fn one_medium(medium: Value) -> Value {
 
 // ── Conformance ─────────────────────────────────────────────────────
 
-/// Guard the vendored suite itself: a fixture silently lost or added would otherwise make
-/// the conformance test below vacuously weaker.
+/// The vendored manifest is the one the source record pins.
 #[test]
-fn test_vendored_fixture_suite_is_complete() {
-    let all = fixtures();
-    let musicbrainz = all.iter().filter(|(_, fixture)| fixture["provider"] == json!("musicbrainz")).count();
-    assert_eq!(all.len(), FIXTURE_TOTAL, "the vendored suite must match the pinned design commit file for file");
-    assert_eq!(musicbrainz, MUSICBRAINZ_FIXTURE_TOTAL, "every musicbrainz fixture must be present");
+fn test_vendored_contract_manifest_matches_its_pinned_digest() {
+    let record: Value = serde_json::from_str(VENDOR_SOURCE).expect("source.json is valid JSON");
+    let pinned = record["contract_sha256"].as_str().expect("source.json pins contract_sha256");
+    assert_eq!(hex::encode(Sha256::digest(CONTRACT_MANIFEST.as_bytes())), pinned);
+}
+
+/// Guard the vendored suite itself: a fixture silently lost, added or edited would otherwise
+/// make the conformance test below vacuously weaker. Compared with design's manifest, not a count.
+#[test]
+fn test_vendored_fixture_suite_matches_the_contract_manifest() {
+    let listed = manifest_fixtures();
+    assert!(!listed.is_empty(), "the contract manifest lists conformance fixtures");
+    let mut on_disk: Vec<(String, String)> = fs::read_dir(fixture_directory())
+        .expect("the vendored media fixture directory is readable")
+        .map(|entry| entry.expect("the fixture directory entry is readable").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .map(|path| {
+            let name = path.file_name().expect("the fixture has a file name").to_string_lossy().to_string();
+            let bytes = fs::read(&path).expect("the fixture is readable");
+            (name, hex::encode(Sha256::digest(&bytes)))
+        })
+        .collect();
+    on_disk.sort();
+    let mut expected = listed;
+    expected.sort();
+    assert_eq!(on_disk, expected, "the vendored suite must match the pinned contract manifest file for file");
 }
 
 /// Every MusicBrainz conformance pair: run the fixture's raw input through the mapper and
@@ -84,7 +119,9 @@ fn test_musicbrainz_conformance_fixtures() {
         );
         checked += 1;
     }
-    assert_eq!(checked, MUSICBRAINZ_FIXTURE_TOTAL, "every musicbrainz fixture must be exercised");
+    let listed = manifest_fixtures().iter().filter(|(name, _)| name.starts_with("musicbrainz-")).count();
+    assert!(checked > 0, "at least one musicbrainz fixture must be exercised");
+    assert_eq!(checked, listed, "every musicbrainz fixture the manifest lists must be exercised");
 }
 
 // ── Shape guarantees ────────────────────────────────────────────────
