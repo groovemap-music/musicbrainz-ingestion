@@ -32,6 +32,7 @@ VOCAB_ROOT = EVENTS_ROOT / "vocab"
 CLOSED_EVENTS_PATH = EVENTS_ROOT / "closed-events.json"
 VENDORED_MEDIA_TAXONOMY_PATH = VOCAB_ROOT / "media-taxonomy.json"
 VENDORED_VOCAB_SOURCE_PATH = VOCAB_ROOT / "source.json"
+VENDORED_MEDIA_CONTRACT_PATH = VOCAB_ROOT / "media-contract.sha256"
 
 
 def json_text(value: Any) -> str:
@@ -181,6 +182,16 @@ def vendored_vocab_errors() -> list[str]:
             f"vendored media taxonomy digest mismatch: {VENDORED_MEDIA_TAXONOMY_PATH.relative_to(ROOT)} "
             f"has sha256 {actual_digest}, but {VENDORED_VOCAB_SOURCE_PATH.relative_to(ROOT)} records {expected_digest}"
         )
+    try:
+        expected_contract = record["contract_sha256"]
+        actual_contract = sha256(VENDORED_MEDIA_CONTRACT_PATH.read_bytes()).hexdigest()
+        if actual_contract != expected_contract:
+            errors.append(
+                f"vendored media contract manifest digest mismatch: {VENDORED_MEDIA_CONTRACT_PATH.relative_to(ROOT)} "
+                f"has sha256 {actual_contract}, but {VENDORED_VOCAB_SOURCE_PATH.relative_to(ROOT)} records {expected_contract}"
+            )
+    except (OSError, KeyError, TypeError) as exc:
+        errors.append(f"media contract digest is not pinned in {VENDORED_VOCAB_SOURCE_PATH.relative_to(ROOT)}: {exc}")
     identifier_source = VOCAB_ROOT / "identifiers-source.json"
     try:
         record = json.loads(identifier_source.read_text(encoding="utf-8"))
